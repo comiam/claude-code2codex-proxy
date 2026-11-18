@@ -1,4 +1,6 @@
-//! Exercise the real proxy process with synthetic auth and loopback HTTP/WebSocket upstreams.
+//! Full protocol matrix in isolated test servers, plus a real shipping-CLI smoke test.
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -53,17 +55,180 @@ fn next_events(script: &Mutex<Script>) -> Vec<Value> {
     events
 }
 
-struct Child(std::process::Child);
-impl Drop for Child {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+const CHILD_READY_FILE: &str = "CCP_TEST_EMPTY_COMPLETION_READY_FILE";
+const CASES: &[&str] = &[
+    "success",
+    "whitespace",
+    "text",
+    "hook",
+    "system",
+    "partial",
+    "unmatched",
+    "error",
+    "failed",
+    "non_completed",
+    "statusless_first",
+    "statusless_middle",
+    "interrupted_middle",
+];
+
+struct Child {
+    process: std::process::Child,
+    stderr: PathBuf,
+}
+
+impl Child {
+    fn diagnostics(&self) -> String {
+        std::fs::read_to_string(&self.stderr).unwrap_or_default()
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn real_process_empty_tool_completion_preserves_negative_cases() {
-    for transport in ["http", "websocket", "auto", "auto-http"] {
+impl Drop for Child {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ProxyProcess {
+    FastTestServer,
+    ShippingCli,
+}
+
+// Invoked by this binary's parent fixture, never by the shipping CLI. Returning
+// immediately without the marker keeps the ordinary test invocation harmless.
+#[test]
+fn fast_proxy_process() {
+    let Some(ready_file) = std::env::var_os(CHILD_READY_FILE) else {
+        return;
+    };
+    claude_code_proxy::retry::set_zero_retry_delay_for_tests(true);
+    claude_code_proxy::providers::codex::websocket::set_zero_websocket_connect_delay_for_tests(
+        true,
+    );
+    let _diagnostics = claude_code_proxy::logging::start_diagnostics();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        std::fs::write(ready_file, listener.local_addr().unwrap().to_string()).unwrap();
+        claude_code_proxy::server::serve_listener(
+            listener,
+            Some(claude_code_proxy::monitor::MonitorHandle::default()),
+            std::future::pending::<()>(),
+        )
+        .await
+        .unwrap();
+    });
+}
+
+async fn start_proxy(
+    kind: ProxyProcess,
+    directory: &Path,
+    upstream: std::net::SocketAddr,
+    transport: &str,
+) -> (Child, reqwest::Client, String) {
+    let ready_file = directory.join("proxy-address");
+    let stderr = directory.join("proxy-stderr.log");
+    let mut base = None;
+    let mut command = match kind {
+        ProxyProcess::FastTestServer => {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .env_clear()
+                .args(["--exact", "fast_proxy_process", "--nocapture"]);
+            command.env(CHILD_READY_FILE, &ready_file);
+            command
+        }
+        ProxyProcess::ShippingCli => {
+            let port = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            base = Some(format!("http://127.0.0.1:{port}"));
+            let mut command = Command::new(env!("CARGO_BIN_EXE_claude-code-proxy"));
+            command
+                .env_clear()
+                .args(["serve", "--port", &port.to_string(), "--no-monitor"]);
+            command
+        }
+    };
+    command
+        .env("HOME", directory)
+        .env("XDG_CONFIG_HOME", directory.join("xdg-config"))
+        .env("CCP_CONFIG_DIR", directory)
+        .env("XDG_STATE_HOME", directory.join("state"))
+        .env(
+            "CCP_CODEX_TRANSPORT",
+            if transport == "auto-http" {
+                "auto"
+            } else {
+                transport
+            },
+        )
+        .env("CCP_CODEX_BASE_URL", format!("http://{upstream}"))
+        .env("CCP_CODEX_PREVIOUS_RESPONSE_ID", "0")
+        .env("CCP_CODEX_SERVER_COMPACTION", "0")
+        .env("CCP_ALIAS_PROVIDER", "codex")
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(std::fs::File::create(&stderr).unwrap()));
+    let mut child = Child {
+        process: command.spawn().unwrap(),
+        stderr,
+    };
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = child.process.try_wait().unwrap() {
+            panic!(
+                "proxy exited before readiness: {status}\n{}",
+                child.diagnostics()
+            );
+        }
+        if base.is_none()
+            && let Ok(address) = std::fs::read_to_string(&ready_file)
+            && let Ok(address) = address.trim().parse::<std::net::SocketAddr>()
+        {
+            assert!(address.ip().is_loopback());
+            base = Some(format!("http://{address}"));
+        }
+        if let Some(base) = base.as_ref()
+            && client
+                .get(format!("{base}/healthz"))
+                .timeout(Duration::from_millis(200))
+                .send()
+                .await
+                .is_ok_and(|response| response.status().is_success())
+        {
+            return (child, client, base.clone());
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "proxy did not start\n{}",
+            child.diagnostics()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn run_cases(
+    transports: &[&'static str],
+    cases: &[&str],
+    kind: ProxyProcess,
+) -> (usize, usize) {
+    let mut requests = 0;
+    let mut total_attempts = 0;
+    for &transport in transports {
         let script = Arc::new(Mutex::new(Script::default()));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream = listener.local_addr().unwrap();
@@ -122,66 +287,9 @@ async fn real_process_empty_tool_completion_preserves_negative_cases() {
             .to_string(),
         )
         .unwrap();
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_claude-code-proxy"));
-        command
-            .env_clear()
-            .env("HOME", dir.path())
-            .env("XDG_CONFIG_HOME", dir.path().join("xdg-config"))
-            .args(["serve", "--port", &port.to_string(), "--no-monitor"])
-            .env("CCP_CONFIG_DIR", dir.path())
-            .env("XDG_STATE_HOME", dir.path().join("state"))
-            .env(
-                "CCP_CODEX_TRANSPORT",
-                if transport == "auto-http" {
-                    "auto"
-                } else {
-                    transport
-                },
-            )
-            .env("CCP_CODEX_BASE_URL", format!("http://{upstream}"))
-            .env("CCP_CODEX_PREVIOUS_RESPONSE_ID", "0")
-            .env("CCP_CODEX_SERVER_COMPACTION", "0")
-            .env("CCP_ALIAS_PROVIDER", "codex")
-            .env("NO_PROXY", "127.0.0.1,localhost")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        let _proxy = Child(command.spawn().unwrap());
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .unwrap();
-        let base = format!("http://127.0.0.1:{port}");
-        let mut ready = false;
-        for _ in 0..100 {
-            if client.get(format!("{base}/healthz")).send().await.is_ok() {
-                ready = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        assert!(ready, "proxy did not start");
+        let (_proxy, client, base) = start_proxy(kind, dir.path(), upstream, transport).await;
         for stream in [false, true] {
-            for case in [
-                "success",
-                "whitespace",
-                "text",
-                "hook",
-                "system",
-                "partial",
-                "unmatched",
-                "error",
-                "failed",
-                "non_completed",
-                "statusless_first",
-                "statusless_middle",
-                "interrupted_middle",
-            ] {
+            for &case in cases {
                 *script.lock().unwrap() = Script {
                     attempts: 0,
                     fail: case == "failed",
@@ -234,6 +342,8 @@ async fn real_process_empty_tool_completion_preserves_negative_cases() {
                 let status = response.status();
                 let body = response.text().await.unwrap();
                 let attempts = script.lock().unwrap().attempts;
+                requests += 1;
+                total_attempts += attempts;
                 let context = format!(
                     "{transport} stream={stream} case={case}: {status} attempts={attempts} body={body}"
                 );
@@ -267,4 +377,30 @@ async fn real_process_empty_tool_completion_preserves_negative_cases() {
         }
         upstream_task.abort();
     }
+    (requests, total_attempts)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_process_empty_tool_completion_preserves_negative_cases() {
+    let totals = run_cases(
+        &["http", "websocket", "auto", "auto-http"],
+        CASES,
+        ProxyProcess::FastTestServer,
+    )
+    .await;
+    assert_eq!(
+        totals,
+        (104, 296),
+        "the full transport/case matrix must stay covered"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shipping_cli_preserves_empty_tool_completion_retry() {
+    let totals = run_cases(&["websocket"], &["success"], ProxyProcess::ShippingCli).await;
+    assert_eq!(
+        totals,
+        (2, 4),
+        "both streaming modes must retry through the real CLI"
+    );
 }

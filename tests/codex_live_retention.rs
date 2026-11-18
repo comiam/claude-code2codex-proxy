@@ -56,10 +56,13 @@ unsafe impl GlobalAlloc for CountingAllocator {
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 const DELTA: &str = "abcdefghijklmnop";
+// Keep enough events to detect small per-event leaks as well as retained text.
+// One retained u64 per delta must exceed the margin between checkpoints.
 const CHECKPOINT: usize = 100_000;
 // Accommodates the fixed 64-slot channels, HTTP/Tungstenite buffers and one
 // current frame on either side. Old full-answer journals grow by many MiB.
 const TRANSIENT_MARGIN: isize = 512 * 1024;
+const _: () = assert!(CHECKPOINT * std::mem::size_of::<u64>() > TRANSIENT_MARGIN as usize);
 
 async fn checkpoint(count: usize, first: &mut Option<isize>, ack: &tokio::sync::mpsc::Sender<()>) {
     if count != CHECKPOINT && count != 2 * CHECKPOINT {

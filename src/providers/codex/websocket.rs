@@ -43,6 +43,7 @@ use super::continuation::ContinuationReservation;
 
 pub const WEBSOCKET_PROTOCOL_HEADER: &str = "responses_websockets=2026-02-06";
 pub const WEBSOCKET_CONNECT_TIMEOUT_MS: u64 = 15_000;
+const WEBSOCKET_REQUEST_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 pub(super) const WEBSOCKET_AMBIGUOUS_WRITE_DETAIL: &str = "websocket_ambiguous_write";
 pub const WEBSOCKET_IDLE_TIMEOUT_MS: u64 = 300_000;
 pub const WEBSOCKET_RESPONSE_START_TIMEOUT_DETAIL: &str = "websocket_response_start_timeout";
@@ -559,6 +560,17 @@ static WS_POOL: once_cell::sync::Lazy<Mutex<HashMap<ConversationIdentity, Arc<Po
 static WS_POOL_TEST_LOCK: AsyncMutex<()> = AsyncMutex::const_new(());
 static WS_CONNECT_GATE: once_cell::sync::Lazy<WebSocketConnectGate> =
     once_cell::sync::Lazy::new(|| WebSocketConnectGate::new(WEBSOCKET_CONNECT_START_SPACING));
+static FAST_TEST_WS_CONNECT_GATE: once_cell::sync::Lazy<WebSocketConnectGate> =
+    once_cell::sync::Lazy::new(|| WebSocketConnectGate::new(Duration::ZERO));
+static ZERO_WEBSOCKET_CONNECT_DELAY_FOR_TESTS: AtomicBool = AtomicBool::new(cfg!(test));
+
+/// Disable only connection-start spacing in an isolated synthetic test process.
+/// Configure once before starting requests; never toggle around concurrent work.
+/// Shipping clients retain the normal spacing unless explicitly called by code.
+#[doc(hidden)]
+pub fn set_zero_websocket_connect_delay_for_tests(enabled: bool) {
+    ZERO_WEBSOCKET_CONNECT_DELAY_FOR_TESTS.store(enabled, Ordering::SeqCst);
+}
 
 // fetch_update supports the Rust 1.89 toolchain.
 #[allow(deprecated)]
@@ -854,7 +866,9 @@ impl WebSocketConnectGate {
 
     async fn wait_to_start(&self, before_start: impl std::future::Future<Output = ()>) {
         let mut last_start = self.last_start.lock().await;
-        if let Some(previous) = *last_start {
+        if !self.start_spacing.is_zero()
+            && let Some(previous) = *last_start
+        {
             tokio::time::sleep_until(previous + self.start_spacing).await;
         }
         before_start.await;
@@ -1106,18 +1120,29 @@ async fn write_request<S>(ws: &mut WebSocketStream<S>, body: String) -> Result<(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let result = tokio::time::timeout(Duration::from_secs(15), ws.send(Message::Text(body))).await;
-    match result {
-        Ok(Ok(())) => Ok(()),
-        _ => Err(CodexError {
-            status: 0,
-            message: "WebSocket request write did not complete; delivery is ambiguous".into(),
-            detail: Some(WEBSOCKET_AMBIGUOUS_WRITE_DETAIL.into()),
-            retry_after: None,
-            usage_limit: None,
-            origin: CodexErrorOrigin::WebSocket,
-        }),
-    }
+    let result = tokio::time::timeout(
+        WEBSOCKET_REQUEST_WRITE_TIMEOUT,
+        ws.send(Message::Text(body)),
+    )
+    .await;
+    let message = match result {
+        Ok(Ok(())) => return Ok(()),
+        Ok(Err(error)) => {
+            format!("WebSocket request write failed: {error}; delivery is ambiguous")
+        }
+        Err(_) => format!(
+            "WebSocket request write timed out after {} seconds; delivery is ambiguous",
+            WEBSOCKET_REQUEST_WRITE_TIMEOUT.as_secs()
+        ),
+    };
+    Err(CodexError {
+        status: 0,
+        message,
+        detail: Some(WEBSOCKET_AMBIGUOUS_WRITE_DETAIL.into()),
+        retry_after: None,
+        usage_limit: None,
+        origin: CodexErrorOrigin::WebSocket,
+    })
 }
 
 pub(super) struct ReadyWebSocket {
@@ -2106,8 +2131,13 @@ async fn connect_with_timeout(
     headers: &HeaderMap,
     connect_timeout_ms: u64,
 ) -> Result<CodexWebSocketStream, CodexError> {
+    let gate = if ZERO_WEBSOCKET_CONNECT_DELAY_FOR_TESTS.load(Ordering::SeqCst) {
+        &*FAST_TEST_WS_CONNECT_GATE
+    } else {
+        &*WS_CONNECT_GATE
+    };
     connect_with_policy(
-        &WS_CONNECT_GATE,
+        gate,
         Duration::from_millis(connect_timeout_ms),
         WEBSOCKET_CONNECT_FORBIDDEN_COOLDOWN,
         || async { cleanup_pool_with_policy(proxy_config.cache_policy) },
@@ -2136,9 +2166,13 @@ where
 {
     let timeout = tokio::time::sleep(read_timeout);
     tokio::pin!(timeout);
-    let mut keepalive = tokio::time::interval(keepalive_interval);
+    // A fresh interval's first tick still goes through the timer driver.
+    // Schedule the first ping in the future instead of waiting before every frame.
+    let mut keepalive = tokio::time::interval_at(
+        tokio::time::Instant::now() + keepalive_interval,
+        keepalive_interval,
+    );
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    keepalive.tick().await;
 
     loop {
         tokio::select! {
@@ -3579,18 +3613,86 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn partial_request_write_is_bounded_and_never_retryable() {
-        let (io, _unread_peer) = tokio::io::duplex(1);
+    #[tokio::test]
+    async fn request_write_sends_complete_text_frame() {
+        let (io, peer) = tokio::io::duplex(4096);
         let mut websocket = WebSocketStream::from_raw_socket(io, Role::Client, None).await;
-        let error = write_request(&mut websocket, "request".repeat(1024))
-            .await
-            .unwrap_err();
+        let mut peer = WebSocketStream::from_raw_socket(peer, Role::Server, None).await;
+        let body = r#"{"type":"response.create"}"#.to_owned();
+
+        write_request(&mut websocket, body.clone()).await.unwrap();
+
+        assert_eq!(peer.next().await.unwrap().unwrap(), Message::Text(body));
+    }
+
+    fn assert_ambiguous_request_write_is_not_retryable(error: &CodexError) {
+        assert_eq!(error.status, 0);
+        assert_eq!(error.origin, CodexErrorOrigin::WebSocket);
         assert_eq!(
             error.detail.as_deref(),
             Some(WEBSOCKET_AMBIGUOUS_WRITE_DETAIL)
         );
-        assert!(!super::super::retryable_live_start_codex_error(&error));
+        assert!(!super::super::retryable_live_start_codex_error(error));
+        let response = super::super::map_codex_error_to_response(error);
+        assert_eq!(response.status(), http::StatusCode::BAD_GATEWAY);
+        assert_eq!(response.headers().get("x-should-retry").unwrap(), "false");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn request_write_io_error_preserves_cause_and_is_never_retryable() {
+        let (io, peer) = tokio::io::duplex(64);
+        drop(peer);
+        let mut websocket = WebSocketStream::from_raw_socket(io, Role::Client, None).await;
+        let started = tokio::time::Instant::now();
+
+        let error = write_request(&mut websocket, "request".into())
+            .await
+            .unwrap_err();
+
+        let cause = tokio_tungstenite::tungstenite::Error::Io(std::io::Error::from(
+            std::io::ErrorKind::BrokenPipe,
+        ));
+        assert_eq!(
+            error.message,
+            format!("WebSocket request write failed: {cause}; delivery is ambiguous")
+        );
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert_ambiguous_request_write_is_not_retryable(&error);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn partial_request_write_is_bounded_and_never_retryable() {
+        let (io, mut unread_peer) = tokio::io::duplex(1);
+        let mut websocket = WebSocketStream::from_raw_socket(io, Role::Client, None).await;
+        let started = tokio::time::Instant::now();
+        let write =
+            tokio::spawn(
+                async move { write_request(&mut websocket, "request".repeat(1024)).await },
+            );
+        let mut first_byte = [0];
+        unread_peer.read_exact(&mut first_byte).await.unwrap();
+
+        tokio::time::advance(Duration::from_secs(15)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !write.is_finished(),
+            "request write must survive 15 seconds"
+        );
+        tokio::time::advance(Duration::from_secs(44)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !write.is_finished(),
+            "request write must survive 59 seconds"
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let error = write.await.unwrap().unwrap_err();
+
+        assert_eq!(started.elapsed(), Duration::from_secs(60));
+        assert_eq!(
+            error.message,
+            "WebSocket request write timed out after 60 seconds; delivery is ambiguous"
+        );
+        assert_ambiguous_request_write_is_not_retryable(&error);
     }
 
     #[tokio::test]
@@ -3811,6 +3913,18 @@ mod tests {
         assert_eq!(pool.len(), 64);
         assert!(!pool.contains_key(&main_owner("new")));
         assert!(pool.contains_key(&main_owner("insert-63")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn zero_spacing_gate_does_not_wait_for_another_runtimes_clock() {
+        let gate = WebSocketConnectGate::new(Duration::ZERO);
+        let started = tokio::time::Instant::now();
+        *gate.last_start.lock().await = Some(started + Duration::from_secs(300));
+
+        gate.wait_to_start(async {}).await;
+
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert_eq!(WS_CONNECT_GATE.start_spacing, Duration::from_secs(1));
     }
 
     #[tokio::test(start_paused = true)]
@@ -5502,13 +5616,75 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn buffered_response_frame_does_not_wait_for_keepalive_tick() {
+        let (client_io, server_io) = tokio::io::duplex(1024);
+        let mut client = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+        let mut server = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+        server.send(Message::Text("ready".into())).await.unwrap();
+        // Put the clock between timer ticks: even an "immediate" new timer
+        // must not delay a frame that is already buffered.
+        tokio::time::advance(Duration::from_micros(1)).await;
+
+        let read = read_ws_frame_with_keepalive(
+            &mut client,
+            Duration::from_secs(60),
+            WEBSOCKET_KEEPALIVE_INTERVAL,
+        );
+        tokio::pin!(read);
+        let frame = futures_util::poll!(read.as_mut());
+
+        assert!(matches!(
+            frame,
+            std::task::Poll::Ready(WebSocketRead::Frame(Some(Ok(Message::Text(text)))))
+                if text == "ready"
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn response_read_timeout_precedes_first_keepalive() {
+        let (client_io, _peer) = tokio::io::duplex(1024);
+        let mut client = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+        let started = tokio::time::Instant::now();
+        let frame = read_ws_frame_with_keepalive(
+            &mut client,
+            Duration::from_secs(5),
+            WEBSOCKET_KEEPALIVE_INTERVAL,
+        )
+        .await;
+
+        assert!(matches!(frame, WebSocketRead::Timeout));
+        assert_eq!(started.elapsed(), Duration::from_secs(5));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn blocked_keepalive_ping_write_keeps_its_deadline() {
+        let (client_io, _unread_peer) = tokio::io::duplex(1);
+        let mut client = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+        let started = tokio::time::Instant::now();
+        let frame = read_ws_frame_with_keepalive(
+            &mut client,
+            Duration::from_secs(60),
+            WEBSOCKET_KEEPALIVE_INTERVAL,
+        )
+        .await;
+
+        assert!(matches!(frame, WebSocketRead::KeepaliveError(_)));
+        assert_eq!(
+            started.elapsed(),
+            WEBSOCKET_KEEPALIVE_INTERVAL + WEBSOCKET_KEEPALIVE_SEND_TIMEOUT
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn silent_response_wait_sends_keepalive_ping() {
         let (client_io, server_io) = tokio::io::duplex(1024);
         let mut client = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
         let mut server = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+        let started = tokio::time::Instant::now();
         let server_task = tokio::spawn(async move {
             let frame = server.next().await.unwrap().unwrap();
             assert!(matches!(frame, Message::Ping(_)));
+            assert_eq!(started.elapsed(), WEBSOCKET_KEEPALIVE_INTERVAL);
             server
                 .send(Message::Text(r#"{"type":"response.created"}"#.into()))
                 .await

@@ -2,11 +2,12 @@ use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
 use claude_code_proxy::providers::codex::websocket::{
     WEBSOCKET_PROTOCOL_HEADER, invalidate_codex_websocket_pool_owner,
+    set_zero_websocket_connect_delay_for_tests,
 };
 use claude_code_proxy::request_identity::ConversationIdentity;
 use claude_code_proxy::server;
@@ -750,6 +751,10 @@ impl TestHarness {
     }
 
     async fn start_with_transport_policy(reuse: Option<bool>, previous: bool) -> Self {
+        // Every upstream in this test binary is a synthetic loopback peer. Set
+        // one process-wide policy before any connection, never toggle it later.
+        static FAST_CONNECT: Once = Once::new();
+        FAST_CONNECT.call_once(|| set_zero_websocket_connect_delay_for_tests(true));
         let upstream = InstrumentedUpstream::spawn().await;
         let config_dir = TempDir::new().unwrap();
         write_codex_auth(config_dir.path());
@@ -960,14 +965,116 @@ fn assert_delta_input(
     );
 }
 
+// The continuation cache policy is initialized once per process. Rerun each
+// eviction case in its own test process with its budgets set at startup.
+struct ContinuationBudgetChild(std::process::Child);
+
+impl Drop for ContinuationBudgetChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+async fn rerun_with_continuation_budgets(
+    test_name: &str,
+    owner_bytes: usize,
+    total_bytes: usize,
+) -> bool {
+    const CHILD_MARKER: &str = "CCP_TEST_CONTINUATION_BUDGET_CHILD";
+    if std::env::var(CHILD_MARKER).as_deref() == Ok(test_name) {
+        return false;
+    }
+
+    let isolated = TempDir::new().unwrap();
+    let stdout_path = isolated.path().join("stdout.log");
+    let stderr_path = isolated.path().join("stderr.log");
+    let mut child = ContinuationBudgetChild(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_name, "--nocapture"])
+            .env_clear()
+            .env(CHILD_MARKER, test_name)
+            .env("HOME", isolated.path())
+            .env("USERPROFILE", isolated.path())
+            .env("XDG_CONFIG_HOME", isolated.path())
+            .env("XDG_STATE_HOME", isolated.path())
+            .env(
+                "CCP_CODEX_CONTINUATION_OWNER_BYTES",
+                owner_bytes.to_string(),
+            )
+            .env(
+                "CCP_CODEX_CONTINUATION_TOTAL_BYTES",
+                total_bytes.to_string(),
+            )
+            .stdout(std::process::Stdio::from(
+                std::fs::File::create(&stdout_path).unwrap(),
+            ))
+            .stderr(std::process::Stdio::from(
+                std::fs::File::create(&stderr_path).unwrap(),
+            ))
+            .spawn()
+            .expect("spawn isolated continuation test"),
+    );
+    let diagnostics = || {
+        format!(
+            "{}{}",
+            std::fs::read_to_string(&stdout_path).unwrap_or_default(),
+            std::fs::read_to_string(&stderr_path).unwrap_or_default()
+        )
+    };
+    // Cover process startup, up to 20 round trips and shutdown without
+    // undercutting the existing 15-second budget of a single operation.
+    let subprocess_timeout = REQUEST_TIMEOUT.saturating_mul(4);
+    let status = tokio::time::timeout(subprocess_timeout, async {
+        loop {
+            if let Some(status) = child
+                .0
+                .try_wait()
+                .expect("check isolated continuation test")
+            {
+                break status;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "isolated continuation test {test_name} timed out: {}",
+            diagnostics()
+        )
+    });
+    assert!(
+        status.success(),
+        "isolated continuation test {test_name} failed: {}",
+        diagnostics()
+    );
+    assert!(
+        std::fs::read_to_string(&stdout_path)
+            .unwrap()
+            .contains("1 passed"),
+        "isolated subprocess must execute the requested test"
+    );
+    true
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn owner_budget_eviction_sends_complete_history_on_the_healthy_socket() {
+    if rerun_with_continuation_budgets(
+        "owner_budget_eviction_sends_complete_history_on_the_healthy_socket",
+        1024,
+        32 * 1024,
+    )
+    .await
+    {
+        return;
+    }
     let _environment_lock = env_lock().await;
     let mut harness = TestHarness::start().await;
     let case = unique("owner-budget");
     let headers = IdentityHeaders::main(&tagged(&case, "session"));
     let prompt = tagged(&case, "first");
-    let oversized_reply = "x".repeat(8 * 1024 * 1024);
+    let oversized_reply = "x".repeat(4 * 1024);
     let first = harness
         .round_trip(
             messages_body(false, vec![message("user", &prompt)]),
@@ -1012,14 +1119,24 @@ async fn owner_budget_eviction_sends_complete_history_on_the_healthy_socket() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn total_budget_eviction_sends_complete_history_on_the_healthy_socket() {
+    if rerun_with_continuation_budgets(
+        "total_budget_eviction_sends_complete_history_on_the_healthy_socket",
+        8 * 1024,
+        32 * 1024,
+    )
+    .await
+    {
+        return;
+    }
     let _environment_lock = env_lock().await;
     let mut harness = TestHarness::start().await;
     let case = unique("total-budget");
-    let reply = "x".repeat(7 * 1024 * 1024);
+    let reply = "x".repeat(4 * 1024);
     let mut oldest = None;
     for index in 0..19 {
         let prompt = tagged(&case, &format!("prompt-{index}"));
-        let headers = IdentityHeaders::main(&tagged(&case, &format!("session-{index}")));
+        let session = tagged(&case, &format!("session-{index}"));
+        let headers = IdentityHeaders::main(&session);
         let capture = harness
             .round_trip(
                 messages_body(false, vec![message("user", &prompt)]),
@@ -1029,11 +1146,29 @@ async fn total_budget_eviction_sends_complete_history_on_the_healthy_socket() {
                 &reply,
             )
             .await;
+        // These five entries fit together under the total budget. Their
+        // admission demonstrates that the per-owner budget accepts a reply.
+        #[allow(deprecated)]
+        let recorded =
+            claude_code_proxy::providers::codex::continuation::has_continuation_for_tests(&session);
+        if index < 5 {
+            assert!(recorded, "owner {index} must initially fit its budget");
+        }
         if index == 0 {
-            oldest = Some((headers, prompt, capture.socket_ordinal));
+            oldest = Some((session, headers, prompt, capture.socket_ordinal));
+            // The fast connection gate no longer separates completions by a
+            // second. Make the first owner older; ties among later owners do not matter.
+            tokio::time::sleep(Duration::from_millis(2)).await;
         }
     }
-    let (headers, prompt, socket) = oldest.unwrap();
+    let (session, headers, prompt, socket) = oldest.unwrap();
+    #[allow(deprecated)]
+    let oldest_retained =
+        claude_code_proxy::providers::codex::continuation::has_continuation_for_tests(&session);
+    assert!(
+        !oldest_retained,
+        "total budget must evict the oldest admitted owner"
+    );
     let next = tagged(&case, "next");
     let capture = harness
         .round_trip(
@@ -3014,7 +3149,8 @@ async fn twenty_tool_turns(previous: Option<bool>) -> Vec<usize> {
         .is_none()
         .then(|| EnvGuard::unset("CCP_CODEX_PREVIOUS_RESPONSE_ID"));
     let identity = IdentityHeaders::main(&unique("twenty-tool-turns"));
-    let mut history = vec![message("user", &"x".repeat(4 * 1024 * 1024))];
+    const SEED_BYTES: usize = 256 * 1024;
+    let mut history = vec![message("user", &"x".repeat(SEED_BYTES))];
     let mut socket = None;
     let mut sizes = Vec::new();
     for turn in 0..20 {
@@ -3034,7 +3170,7 @@ async fn twenty_tool_turns(previous: Option<bool>) -> Vec<usize> {
                 assert_eq!(capture.socket_ordinal, socket);
             }
             socket = Some(capture.socket_ordinal);
-            assert!(capture.wire_bytes > 4 * 1024 * 1024);
+            assert!(capture.wire_bytes > SEED_BYTES);
         } else {
             assert_eq!(
                 capture.previous_response_id(),
@@ -3042,7 +3178,7 @@ async fn twenty_tool_turns(previous: Option<bool>) -> Vec<usize> {
             );
             assert_eq!(capture.socket_ordinal, socket.unwrap());
             assert!(
-                capture.wire_bytes < 64 * 1024,
+                capture.wire_bytes < 16 * 1024,
                 "warm request repeated initial history"
             );
             let input = capture.body["input"].as_array().unwrap();
