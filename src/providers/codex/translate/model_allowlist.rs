@@ -23,6 +23,8 @@ pub const ALLOWED_MODELS: &[&str] = &[
     "gpt-6-sol",
     "gpt-6.1-sol",
     "gpt-6.1-terra",
+    "gpt-6.2-sol",
+    "gpt-6.2-astra",
 ];
 
 pub const MODEL_ALIASES: &[(&str, &str)] = &[
@@ -208,6 +210,8 @@ pub fn uses_responses_lite(model: &str) -> bool {
             | "gpt-6-sol"
             | "gpt-6.1-sol"
             | "gpt-6.1-terra"
+            | "gpt-6.2-sol"
+            | "gpt-6.2-astra"
     ) || (!ALLOWED_MODELS.contains(&model)
         && catalog_model(model)
             .is_some_and(|entry| entry.supported_in_api && entry.use_responses_lite))
@@ -528,6 +532,32 @@ mod tests {
             assert_eq!(resolved.service_tier, tier);
         }
         assert!(!is_valid_model_for_codex("gpt-6.1-terra-ultrafast"));
+    }
+
+    #[test]
+    fn gpt_6_2_models_match_public_catalog_metadata() {
+        for model in ["gpt-6.2-sol", "gpt-6.2-astra"] {
+            assert!(ALLOWED_MODELS.contains(&model), "{model}");
+            assert!(assert_allowed_model(model).is_ok(), "{model}");
+            assert!(is_valid_model_for_codex(model), "{model}");
+            assert!(uses_responses_lite(model), "{model}");
+            // Full-lane availability is not established for these models.
+            assert!(uses_responses_lite_with_full_lane(model, true), "{model}");
+            let fast = format!("{model}-fast");
+            assert_eq!(tier_model_variants(model), [fast.clone()], "{model}");
+            for (requested, tier) in [(model, None), (fast.as_str(), Some(ServiceTier::Priority))] {
+                assert!(is_valid_model_for_codex(requested), "{requested}");
+                let resolved = resolve_with_model_override(requested, None);
+                assert_eq!(resolved.model, model, "{requested}");
+                assert_eq!(resolved.service_tier, tier, "{requested}");
+            }
+            assert!(!is_valid_model_for_codex(&format!("{model}-ultrafast")));
+            assert_eq!(
+                service_tier_for_model(model, ServiceTier::Ultrafast),
+                ServiceTier::Priority,
+                "{model}"
+            );
+        }
     }
 
     #[test]

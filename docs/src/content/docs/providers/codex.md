@@ -36,6 +36,8 @@ The proxy does not fetch models or read Codex CLI credentials.
 
 `gpt-6.1-terra` is registered with its Responses Lite lane, alongside `gpt-6.1-sol`. The current Codex catalog advertises priority (Fast) service for Terra, exposed locally as `gpt-6.1-terra-fast`; it does not advertise a Terra `-ultrafast` model variant. Explicit `/proxy-speed` tier values still follow the API-pass-through policy below.
 
+`gpt-6.2-sol` and `gpt-6.2-astra` are also built-in models using Responses Lite, even without a local Codex model cache. The [public Codex catalog](https://github.com/openai/codex/blob/main/codex-rs/models-manager/models.json) advertises priority (Fast) for both, exposed as `gpt-6.2-sol-fast` and `gpt-6.2-astra-fast`, but no `-ultrafast` variants. Their full-lane availability is not established, so `codex.fullLane` keeps these models on Lite. Existing Claude-style aliases are unchanged.
+
 Claude-style aliases map to Codex models: `haiku` and `claude-haiku-*` to `gpt-6-luna`, `sonnet` and `claude-sonnet-*` to `gpt-5.6-terra`, and `opus`, `fable`, `claude-opus-*` (including `claude-opus-5-5`), and `claude-fable-*` to `gpt-6-sol`.
 
 Append `-fast` to any registered Codex model to request `service_tier: "priority"`. For example, `gpt-6-sol-fast` selects `gpt-6-sol` with fast service.

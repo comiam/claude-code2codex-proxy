@@ -46,6 +46,7 @@ fn write_catalog(dir: &TempDir, extra: &str) {
             "models":[entry(extra,true,"list",true), entry("gpt-test-hidden",true,"hide",false),
                 entry("gpt-test-denied",false,"list",true),
                 entry("gpt-5.4",true,"list",true), entry("gpt-6.1-terra",false,"hide",false),
+                entry("gpt-6.2-sol",false,"hide",false), entry("gpt-6.2-astra",false,"hide",false),
                 entry("opus",true,"list",false), entry("gpt-test-forged-fast",true,"list",true),
                 {"slug":"gpt-test-incomplete"}]
         }))
@@ -71,6 +72,11 @@ async fn catalog_drives_discovery_routing_tiers_and_lanes_in_actual_process() {
         assert!(!listing.contains(absent), "{absent}");
     }
     assert!(listing.contains("gpt-6.1-terra"));
+    for model in ["gpt-6.2-sol", "gpt-6.2-astra"] {
+        assert!(listing.contains(model), "{model}");
+        assert!(listing.contains(&format!("{model}-fast")), "{model}");
+        assert!(!listing.contains(&format!("{model}-ultrafast")), "{model}");
+    }
     assert!(listing.contains("gpt-6-astra-ultrafast"));
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -160,6 +166,16 @@ async fn catalog_drives_discovery_routing_tiers_and_lanes_in_actual_process() {
         ),
         ("gpt-5.4", "gpt-5.4", false, None),
         ("gpt-6.1-terra", "gpt-6.1-terra", true, None),
+        ("gpt-6.2-sol", "gpt-6.2-sol", true, None),
+        ("gpt-6.2-sol-fast", "gpt-6.2-sol", true, Some("priority")),
+        ("gpt-6.2-astra", "gpt-6.2-astra", true, None),
+        (
+            "gpt-6.2-astra-fast",
+            "gpt-6.2-astra",
+            true,
+            Some("priority"),
+        ),
+
         ("opus", "gpt-6-sol", true, None),
         (
             "gpt-6-astra-ultrafast",
@@ -190,30 +206,36 @@ async fn catalog_drives_discovery_routing_tiers_and_lanes_in_actual_process() {
         );
         assert_eq!(headers["authorization"], "Bearer synthetic-access");
     }
-    for route in ["/v1/messages", "/v1/chat/completions"] {
-        let mut request = json!({"model":"gpt-test-future-fast","stream":false,
-                "messages":[{"role":"user","content":"synthetic"}]});
-        if route == "/v1/messages" {
-            request["max_tokens"] = json!(64);
+    for (requested, expected) in [
+        ("gpt-test-future-fast", "gpt-test-future"),
+        ("gpt-6.2-sol-fast", "gpt-6.2-sol"),
+        ("gpt-6.2-astra-fast", "gpt-6.2-astra"),
+    ] {
+        for route in ["/v1/messages", "/v1/chat/completions"] {
+            let mut request = json!({"model":requested,"stream":false,
+                    "messages":[{"role":"user","content":"synthetic"}]});
+            if route == "/v1/messages" {
+                request["max_tokens"] = json!(64);
+            }
+            let response = client
+                .post(format!("{url}{route}"))
+                .json(&request)
+                .send()
+                .await
+                .unwrap();
+            let status = response.status();
+            let text = response.text().await.unwrap();
+            assert!(status.is_success(), "{requested} {route}: {status} {text}");
+            assert!(text.contains("synthetic ok"), "{requested} {route}: {text}");
+            let (headers, body) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(body["model"], expected);
+            assert_eq!(body["service_tier"], "priority");
+            assert!(headers.contains_key("x-openai-internal-codex-responses-lite"));
+            assert!(body.get("client_metadata").is_some());
         }
-        let response = client
-            .post(format!("{url}{route}"))
-            .json(&request)
-            .send()
-            .await
-            .unwrap();
-        let status = response.status();
-        let text = response.text().await.unwrap();
-        assert!(status.is_success(), "{route}: {status} {text}");
-        assert!(text.contains("synthetic ok"), "{route}: {text}");
-        let (headers, body) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(body["model"], "gpt-test-future");
-        assert_eq!(body["service_tier"], "priority");
-        assert!(headers.contains_key("x-openai-internal-codex-responses-lite"));
-        assert!(body.get("client_metadata").is_some());
     }
     for full_lane in [false, true] {
         std::fs::write(
@@ -311,5 +333,10 @@ async fn catalog_drives_discovery_routing_tiers_and_lanes_in_actual_process() {
         .unwrap();
     assert!(!listing.contains("gpt-test-added"));
     assert!(listing.contains("gpt-6.1-terra"));
+    for model in ["gpt-6.2-sol", "gpt-6.2-astra"] {
+        assert!(listing.contains(model), "{model}");
+        assert!(listing.contains(&format!("{model}-fast")), "{model}");
+        assert!(!listing.contains(&format!("{model}-ultrafast")), "{model}");
+    }
     upstream_task.abort();
 }

@@ -1,6 +1,7 @@
 pub mod anthropic;
 pub mod auth;
 mod bounded_json;
+mod brave;
 pub(crate) use bounded_json::bounded_json_size;
 pub mod config;
 pub mod logging;

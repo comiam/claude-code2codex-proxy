@@ -1,8 +1,9 @@
+use crate::brave::BraveCommand;
 use crate::config::AliasProvider;
 use crate::proxy_speed::ProxySpeedMode;
 use crate::registry::normalize_incoming_model;
 use std::collections::{HashMap, VecDeque};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 const SESSION_IDLE_TTL_MS: u64 = 30 * 60 * 1000;
 pub const MAX_SESSIONS: usize = 10_000;
@@ -12,6 +13,8 @@ pub struct SessionState {
     pub seq: u64,
     pub affinity_provider: Option<AliasProvider>,
     pub proxy_speed: Option<ProxySpeedMode>,
+    pub(crate) brave_enabled: bool,
+    brave_notice: Option<Arc<str>>,
     pub last_seen: u64,
 }
 
@@ -51,35 +54,49 @@ pub fn record_session_request(
     model: &str,
     now: u64,
 ) -> Option<SessionState> {
-    record_session_request_with_affinity_update(session_id, prior, provider_name, model, true, now)
+    record_message_request(session_id, prior, provider_name, model, true, false, now).0
 }
 
-pub(crate) fn record_session_request_with_affinity_update(
+pub(crate) fn record_message_request(
     session_id: Option<&str>,
     prior: Option<&SessionState>,
     provider_name: &str,
     model: &str,
     update_affinity: bool,
+    claim_brave_notice: bool,
     now: u64,
-) -> Option<SessionState> {
-    let id = session_id?;
+) -> (Option<SessionState>, Option<Arc<str>>) {
+    let Some(id) = session_id else {
+        return (None, None);
+    };
     let mut store = SESSIONS.lock().expect("session lock");
-    Some(store.record_request(
+    let current = store.record_request(
         id,
         prior,
         provider_name,
         model,
         SessionUpdate {
             update_affinity,
-            proxy_speed: None,
+            ..SessionUpdate::default()
         },
         now,
-    ))
+    );
+    let notice = if claim_brave_notice {
+        store
+            .map
+            .get_mut(id)
+            .and_then(|state| state.brave_notice.take())
+    } else {
+        None
+    };
+    (Some(current), notice)
 }
 
+#[derive(Default)]
 struct SessionUpdate {
     update_affinity: bool,
     proxy_speed: Option<ProxySpeedMode>,
+    brave: Option<BraveCommand>,
 }
 
 impl SessionStore {
@@ -99,9 +116,10 @@ impl SessionStore {
                     .filter(|state| now.saturating_sub(state.last_seen) <= SESSION_IDLE_TTL_MS)
                     .cloned()
                     .map(|mut state| {
-                        // An evicted/expired/restarted store must not recover speed
-                        // from an in-flight request's stale snapshot.
+                        // A stale request snapshot cannot restore session controls.
                         state.proxy_speed = None;
+                        state.brave_enabled = false;
+                        state.brave_notice = None;
                         state
                     })
             })
@@ -109,12 +127,21 @@ impl SessionStore {
                 seq: 0,
                 affinity_provider: None,
                 proxy_speed: None,
+                brave_enabled: false,
+                brave_notice: None,
                 last_seen: now,
             });
         next.seq += 1;
         next.last_seen = now;
         if let Some(mode) = update.proxy_speed {
             next.proxy_speed = Some(mode);
+        }
+        if let Some(command) = update.brave {
+            next.brave_enabled = matches!(command, BraveCommand::Enable(_));
+            next.brave_notice = match command {
+                BraveCommand::Enable(reason) => Some(reason),
+                BraveCommand::Disable => None,
+            };
         }
         if update.update_affinity
             && is_alias_routable_provider(provider_name)
@@ -171,9 +198,29 @@ pub fn record_session_request_with_speed(
         SessionUpdate {
             update_affinity: true,
             proxy_speed: Some(mode),
+            ..SessionUpdate::default()
         },
         now,
     ))
+}
+
+pub(crate) fn record_local_brave_request(
+    session_id: &str,
+    prior: Option<&SessionState>,
+    command: Option<BraveCommand>,
+    now: u64,
+) -> SessionState {
+    SESSIONS.lock().expect("session lock").record_request(
+        session_id,
+        prior,
+        "",
+        "",
+        SessionUpdate {
+            brave: command,
+            ..SessionUpdate::default()
+        },
+        now,
+    )
 }
 
 fn is_alias_routable_provider(name: &str) -> bool {
@@ -211,6 +258,7 @@ mod tests {
             SessionUpdate {
                 update_affinity: true,
                 proxy_speed: mode,
+                ..SessionUpdate::default()
             },
             now,
         )
@@ -248,7 +296,7 @@ mod tests {
             "kimi-for-coding",
             SessionUpdate {
                 update_affinity: false,
-                proxy_speed: None,
+                ..SessionUpdate::default()
             },
             4,
         );
@@ -485,14 +533,16 @@ mod tests {
             .expect("initial session");
         assert_eq!(initial.affinity_provider, Some(AliasProvider::Codex));
 
-        let after_review = record_session_request_with_affinity_update(
+        let after_review = record_message_request(
             Some(session_id),
             Some(&initial),
             "kimi",
             "kimi-for-coding",
             false,
+            false,
             2,
         )
+        .0
         .expect("updated session");
         assert_eq!(after_review.seq, 2);
         assert_eq!(after_review.affinity_provider, Some(AliasProvider::Codex));

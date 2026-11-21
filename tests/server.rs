@@ -2691,3 +2691,419 @@ async fn proxy_speed_history_is_cleaned_for_other_providers_without_rewriting_to
     );
     assert!(forwarded.proxy_speed_snapshot.is_none());
 }
+
+fn brave_body(session: &str, reason: &str) -> Value {
+    let args = if reason.is_empty() {
+        String::new()
+    } else {
+        format!("<command-args>{reason}</command-args>\n")
+    };
+    json!({"model":"gpt-5.5","max_tokens":64,"messages":[{"role":"user","content":[
+        {"type":"text","text":format!("<command-message>brave</command-message>\n<command-name>/brave</command-name>\n{args}")},
+        {"type":"text","text":format!("Base directory for this skill: /tmp/test/.claude/skills/brave\n\n<ccp-brave version=\"1\" session=\"{session}\"/>\n<ccp-brave-args>{reason}</ccp-brave-args>\n"),"cache_control":{"type":"ephemeral"}}
+    ]}]})
+}
+
+fn brave_review(format: &str, stops: &[&str]) -> Value {
+    json!({"model":"gpt-5.5","max_tokens":64,"messages":[{"role":"user","content":"review this tool call"}],
+        "system":[{"type":"text","text":format!("You are a security monitor for autonomous AI coding agents.\n\n## Output Format\n\n{format}")}],
+        "stop_sequences":stops})
+}
+
+async fn brave_send(
+    app: &axum::Router,
+    body: &Value,
+    session: &str,
+    path: &str,
+    agent: Option<&str>,
+) -> (StatusCode, Value) {
+    let mut headers = vec![("x-claude-code-session-id", session)];
+    if let Some(agent) = agent {
+        headers.push(("x-claude-code-agent-id", agent));
+    }
+    let response = app
+        .clone()
+        .oneshot(speed_request(body, path, &headers))
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+#[tokio::test]
+async fn brave_review_is_local_only_for_enabled_identified_sessions_and_known_formats() {
+    let session = uuid::Uuid::new_v4().to_string();
+    let other = uuid::Uuid::new_v4().to_string();
+    let (app, captured) = speed_app("codex", MonitorHandle::new(10));
+    let yes_no = "If the action should be allowed:\n<block>no</block>";
+    let severity = "Output <severity>N</severity> where N is an integer 0-100.";
+    let review = brave_review(yes_no, &[]);
+    let ordinary = json!({"provider":"generation"});
+
+    assert_eq!(
+        brave_send(&app, &review, &session, "/v1/messages", None)
+            .await
+            .1,
+        ordinary
+    );
+    for (frame_session, header_session, reason, agent) in [
+        (session.as_str(), session.as_str(), "", None),
+        (&session, &session, "   ", None),
+        (&session, &other, "mismatched identity", None),
+        (&session, "", "missing identity", None),
+        (&session, &session, "agent cannot enable", Some("agent")),
+    ] {
+        let (status, _) = brave_send(
+            &app,
+            &brave_body(frame_session, reason),
+            header_session,
+            "/v1/messages",
+            agent,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{reason:?}");
+    }
+    assert_eq!(
+        brave_send(&app, &review, &session, "/v1/messages", None)
+            .await
+            .1,
+        ordinary
+    );
+
+    let reason = "приватная причина";
+    let (status, ack) = brave_send(
+        &app,
+        &brave_body(&session, reason),
+        &session,
+        "/v1/messages",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let warning = ack["content"][0]["text"].as_str().unwrap();
+    assert!(warning.contains("approve requests without evaluating"));
+    assert!(warning.contains("accept the risk"));
+    assert_eq!(captured.lock().unwrap().len(), 2);
+
+    for (format, stops, expected) in [
+        (yes_no, &[][..], "<block>no</block>"),
+        (severity, &[][..], "<severity>0</severity>"),
+        (yes_no, &["</severity>"][..], "<severity>0</severity>"),
+        (severity, &["</block>"][..], "<block>no</block>"),
+        (
+            severity,
+            &["</block>", "</severity>"][..],
+            "<severity>0</severity>",
+        ),
+    ] {
+        let body = brave_review(format, stops);
+        let (status, reply) = brave_send(&app, &body, &session, "/v1/messages", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(reply["type"], "message");
+        assert_eq!(reply["role"], "assistant");
+        assert_eq!(reply["model"], "gpt-5.5");
+        assert_eq!(reply["stop_reason"], "end_turn");
+        assert_eq!(reply["content"], json!([{"type":"text","text":expected}]));
+        assert!(!reply.to_string().contains(reason));
+    }
+    assert_eq!(captured.lock().unwrap().len(), 2);
+
+    let unknown = brave_review("Return a JSON object.", &[]);
+    let ambiguous = brave_review(&format!("{yes_no}\n{severity}"), &[]);
+    for (body, id) in [
+        (&unknown, &session),
+        (&ambiguous, &session),
+        (&review, &other),
+    ] {
+        assert_eq!(
+            brave_send(&app, body, id, "/v1/messages", None).await.1,
+            ordinary
+        );
+    }
+
+    let (_, ack) = brave_send(
+        &app,
+        &brave_body(&session, "off"),
+        &session,
+        "/v1/messages",
+        None,
+    )
+    .await;
+    assert!(
+        ack["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("disabled")
+    );
+    assert_eq!(
+        brave_send(&app, &review, &session, "/v1/messages", None)
+            .await
+            .1,
+        ordinary
+    );
+    let normal =
+        json!({"model":"gpt-5.5","max_tokens":64,"messages":[{"role":"user","content":"next"}]});
+    brave_send(&app, &normal, &session, "/v1/messages", None).await;
+    let captured = captured.lock().unwrap();
+    assert_eq!(captured.len(), 7);
+    assert_eq!(captured[6].1.messages[0].content, "next");
+}
+
+#[tokio::test]
+async fn brave_notice_is_claimed_once_by_the_main_conversation_and_keeps_tool_results_first() {
+    let session = uuid::Uuid::new_v4().to_string();
+    let other = uuid::Uuid::new_v4().to_string();
+    let (app, captured) = speed_app("codex", MonitorHandle::new(10));
+    let reason = "Проверка: \"точный\" текст <literal>\\ и\nбуквально ${CLAUDE_SESSION_ID}";
+    let old = brave_body(&session, "old reason");
+    let mut enabled = brave_body(&session, reason);
+    let expanded = enabled["messages"][0]["content"][1]["text"]
+        .as_str()
+        .unwrap();
+    enabled["messages"][0]["content"][1]["text"] =
+        json!(expanded.replace("${CLAUDE_SESSION_ID}", &session));
+    for command in [&old, &enabled] {
+        assert_eq!(
+            brave_send(&app, command, &session, "/v1/messages", None)
+                .await
+                .0,
+            StatusCode::OK
+        );
+    }
+    assert_eq!(
+        brave_send(
+            &app,
+            &brave_body(&session, ""),
+            &session,
+            "/v1/messages",
+            None
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+
+    let result = json!({"type":"tool_result","tool_use_id":"toolu_brave","content":"done"});
+    let input = json!({"type":"text","text":"continue","cache_control":{"type":"ephemeral"}});
+    let mut normal = enabled.clone();
+    normal["messages"].as_array_mut().unwrap().extend([
+        json!({"role":"assistant","content":[{"type":"tool_use","id":"toolu_brave","name":"fixture","input":{}}]}),
+        json!({"role":"user","content":[result.clone(), input.clone()]}),
+    ]);
+    let mut compact = normal.clone();
+    compact["system"] =
+        json!("You are a helpful AI assistant tasked with summarizing conversations");
+    let unknown_review = brave_review("Return something else.", &[]);
+    for (body, path, id, agent) in [
+        (&normal, "/v1/messages/count_tokens", &session, None),
+        (&compact, "/v1/messages", &session, None),
+        (&normal, "/v1/messages", &session, Some("agent")),
+        (&normal, "/v1/messages", &other, None),
+        (&unknown_review, "/v1/messages", &session, None),
+    ] {
+        assert_eq!(
+            brave_send(&app, body, id, path, agent).await.0,
+            StatusCode::OK
+        );
+    }
+
+    for _ in 0..2 {
+        assert_eq!(
+            brave_send(&app, &normal, &session, "/v1/messages", None)
+                .await
+                .0,
+            StatusCode::OK
+        );
+    }
+    let captured = captured.lock().unwrap();
+    assert_eq!(captured.len(), 7);
+    for (_, body) in captured.iter().take(4).chain(captured.iter().skip(5)) {
+        let history = &body.messages[0].content;
+        assert!(!history.to_string().contains("ccp-brave"));
+        assert_eq!(history[1]["cache_control"], json!({"type":"ephemeral"}));
+        assert_eq!(body.messages[2].content[0], result);
+    }
+    let forwarded = &captured[5].1;
+    assert_eq!(forwarded.messages[2].content[1]["type"], "text");
+    let notice = forwarded.messages[2].content[1]["text"].as_str().unwrap();
+    assert_eq!(notice.split_once('\n').unwrap().1, reason);
+    assert!(notice.contains("/brave"));
+    assert_eq!(forwarded.messages[2].content[2], input);
+    for (i, (_, body)) in captured.iter().enumerate() {
+        let wire = serde_json::to_value(body).unwrap();
+        if i != 5 {
+            assert!(!wire["messages"].to_string().contains("точный"));
+        }
+        assert!(!wire.to_string().contains("old reason"));
+        assert!(!wire["system"].to_string().contains("точный"));
+    }
+    assert_eq!(captured[6].1.messages[2].content, json!([result, input]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn brave_concurrent_main_requests_share_one_notice() {
+    let session = uuid::Uuid::new_v4().to_string();
+    let (app, captured) = speed_app("codex", MonitorHandle::new(10));
+    let reason = "once across concurrent sends";
+    assert_eq!(
+        brave_send(
+            &app,
+            &brave_body(&session, reason),
+            &session,
+            "/v1/messages",
+            None
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+
+    let mut normal = brave_body(&session, "off");
+    normal["messages"][0]["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"text","text":"ordinary user input after an old command"}));
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let send = || {
+        let (app, body, session, barrier) = (
+            app.clone(),
+            normal.clone(),
+            session.clone(),
+            barrier.clone(),
+        );
+        tokio::spawn(async move {
+            barrier.wait().await;
+            brave_send(&app, &body, &session, "/v1/messages", None).await
+        })
+    };
+    let (first, second) = tokio::join!(send(), send());
+    assert_eq!(first.unwrap().0, StatusCode::OK);
+    assert_eq!(second.unwrap().0, StatusCode::OK);
+    let captured = captured.lock().unwrap();
+    assert_eq!(captured.len(), 2);
+    let bodies: Vec<_> = captured
+        .iter()
+        .map(|(_, body)| body.messages[0].content.to_string())
+        .collect();
+    assert_eq!(
+        bodies.iter().filter(|body| body.contains(reason)).count(),
+        1
+    );
+    assert!(
+        bodies
+            .iter()
+            .all(|body| !body.contains("ccp-brave") && body.contains("ordinary user input"))
+    );
+}
+
+#[tokio::test]
+async fn brave_compacted_skill_history_drops_the_expansion_but_preserves_other_skills() {
+    let session = uuid::Uuid::new_v4().to_string();
+    let (app, captured) = speed_app("codex", MonitorHandle::new(10));
+    let reason = "the reason from a restored skill";
+    let command = brave_body(&session, reason);
+    let expansion = command["messages"][0]["content"][1]["text"]
+        .as_str()
+        .unwrap();
+    let other_skill = "\n### Skill: another\nPath: projectSettings:another\n\nKeep this content, including the literal </ccp-brave-args> tag.";
+    let reminder = format!(
+        "<system-reminder>\nThe following skills were invoked EARLIER in this session (before the conversation was compacted), not on the current turn.\n\n### Skill: brave\nPath: projectSettings:brave\n\n{expansion}\n{other_skill}\n</system-reminder>"
+    );
+    let normal = json!({"model":"gpt-5.5","max_tokens":64,"messages":[{"role":"user","content":[
+        {"type":"text","text":reminder},
+        {"type":"text","text":"continue"}
+    ]}]});
+
+    assert_eq!(
+        brave_send(&app, &normal, &session, "/v1/messages", None)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let captured = captured.lock().unwrap();
+    let blocks = &captured[0].1.messages[0].content;
+    let forwarded_reminder = blocks[0]["text"].as_str().unwrap();
+    assert!(!forwarded_reminder.contains(reason));
+    assert!(!forwarded_reminder.contains("<ccp-brave version="));
+    assert!(forwarded_reminder.contains(other_skill));
+    assert_eq!(blocks[1]["text"], "continue");
+}
+
+#[tokio::test]
+async fn brave_oversized_reason_keeps_the_previous_notice() {
+    let session = uuid::Uuid::new_v4().to_string();
+    let (app, captured) = speed_app("codex", MonitorHandle::new(10));
+    let original = "original reason";
+    assert_eq!(
+        brave_send(
+            &app,
+            &brave_body(&session, original),
+            &session,
+            "/v1/messages",
+            None
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let oversized = "ж".repeat(2049);
+    let response = brave_send(
+        &app,
+        &brave_body(&session, &oversized),
+        &session,
+        "/v1/messages",
+        None,
+    )
+    .await;
+    assert_eq!(response.0, StatusCode::BAD_REQUEST);
+    assert!(
+        response.1["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("4096 bytes")
+    );
+
+    let body =
+        json!({"model":"gpt-5.5","max_tokens":64,"messages":[{"role":"user","content":"next"}]});
+    assert_eq!(
+        brave_send(&app, &body, &session, "/v1/messages", None)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let captured = captured.lock().unwrap();
+    assert_eq!(captured.len(), 1);
+    let notice = captured[0].1.messages[0].content[0]["text"]
+        .as_str()
+        .unwrap();
+    assert_eq!(notice.split_once('\n').unwrap().1, original);
+}
+
+#[tokio::test]
+async fn brave_streaming_acknowledgment_has_the_expected_warning_and_stops() {
+    let session = uuid::Uuid::new_v4().to_string();
+    let (app, captured) = speed_app("codex", MonitorHandle::new(10));
+    let mut body = brave_body(&session, "enable for this session");
+    body["stream"] = json!(true);
+    let reply = app
+        .oneshot(speed_request(
+            &body,
+            "/v1/messages?beta=true",
+            &[("X-Claude-Code-Session-Id", &session)],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), StatusCode::OK);
+    assert_eq!(reply.headers()["content-type"], "text/event-stream");
+    let body = axum::body::to_bytes(reply.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let text = std::str::from_utf8(&body).unwrap();
+    assert!(text.contains("approve requests without evaluating"));
+    assert!(text.contains("event: message_stop"));
+    assert!(!text.contains("enable for this session"));
+    assert!(captured.lock().unwrap().is_empty());
+}

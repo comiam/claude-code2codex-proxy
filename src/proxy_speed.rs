@@ -109,8 +109,6 @@ pub fn acknowledgment_response(
     model: &str,
     stream: bool,
 ) -> axum::response::Response {
-    use axum::response::IntoResponse;
-    use serde_json::json;
     let mode = command.mode.as_str();
     let policy = if command.mode == ProxySpeedMode::Off {
         "Service tier is omitted for this session, including global and model-suffix settings."
@@ -120,55 +118,7 @@ pub fn acknowledgment_response(
     let text = format!(
         "Proxy speed: {mode}, saved for this session only. {policy} Model and reasoning effort are unchanged. Compact and standalone search keep their existing behavior; acceleration is not promised."
     );
-    let mut message = json!({
-        "id": format!("msg_{}", uuid::Uuid::new_v4().simple()),
-        "type": "message", "role": "assistant", "model": model,
-        "content": [{"type":"text", "text":text}],
-        "stop_reason":"end_turn", "stop_sequence":null,
-        "usage":{"input_tokens":0, "output_tokens":0}
-    });
-    if !stream {
-        return axum::Json(message).into_response();
-    }
-    message["content"] = json!([]);
-    message["stop_reason"] = Value::Null;
-    let events = [
-        (
-            "message_start",
-            json!({"type":"message_start", "message":message}),
-        ),
-        (
-            "content_block_start",
-            json!({"type":"content_block_start", "index":0, "content_block":{"type":"text", "text":""}}),
-        ),
-        (
-            "content_block_delta",
-            json!({"type":"content_block_delta", "index":0, "delta":{"type":"text_delta", "text":text}}),
-        ),
-        (
-            "content_block_stop",
-            json!({"type":"content_block_stop", "index":0}),
-        ),
-        (
-            "message_delta",
-            json!({"type":"message_delta", "delta":{"stop_reason":"end_turn", "stop_sequence":null}, "usage":{"output_tokens":0}}),
-        ),
-        ("message_stop", json!({"type":"message_stop"})),
-    ];
-    let bytes: Vec<u8> = events
-        .iter()
-        .flat_map(|(event, data)| {
-            crate::anthropic::encode_sse_event(Some(event), &data.to_string())
-        })
-        .collect();
-    (
-        [
-            ("content-type", "text/event-stream"),
-            ("cache-control", "no-cache"),
-        ],
-        bytes,
-    )
-        .into_response()
+    crate::anthropic::local_text_message(&text, model, stream)
 }
 
 fn parse_message(message: &Message) -> Result<Option<ProxySpeedCommand>, ControlError> {
