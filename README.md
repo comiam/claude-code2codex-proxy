@@ -156,6 +156,22 @@ and restart the client; typing an unavailable command does not activate it.
 See the [command guide](integrations/claude-code/README.md) for installation
 and removal details.
 
+## Tool review in Claude Code
+
+Codex conversations use server-side tool review when Claude Code requests it
+through the `dangerous-tool-use` beta or `safeguards`. The proxy checks each
+proposed tool call before returning its verdict to Claude Code. The client's
+permission rules and sandbox still apply.
+
+The review is a separate HTTP request on your existing Codex connection settings
+and subscription. It consumes Codex quota. Provider prompt cache hits can
+reduce billed input, depending on the upstream. Plain text replies require no
+review request.
+
+The bundled [`/brave` skill](integrations/claude-code/skills/brave/SKILL.md) lets
+you skip proxy review for the current session with `/brave <reason>`.
+`/brave off` restores review on subsequent turns.
+
 ## Models and reasoning effort
 
 List the models supported by your installed proxy:

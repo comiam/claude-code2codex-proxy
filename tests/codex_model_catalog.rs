@@ -72,7 +72,7 @@ async fn catalog_drives_discovery_routing_tiers_and_lanes_in_actual_process() {
         assert!(!listing.contains(absent), "{absent}");
     }
     assert!(listing.contains("gpt-6.1-terra"));
-    for model in ["gpt-6.2-sol", "gpt-6.2-astra"] {
+    for model in ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"] {
         assert!(listing.contains(model), "{model}");
         assert!(listing.contains(&format!("{model}-fast")), "{model}");
         assert!(!listing.contains(&format!("{model}-ultrafast")), "{model}");
@@ -175,7 +175,13 @@ async fn catalog_drives_discovery_routing_tiers_and_lanes_in_actual_process() {
             true,
             Some("priority"),
         ),
-
+        ("gpt-6.3-astra", "gpt-6.3-astra", true, None),
+        (
+            "gpt-6.3-astra-fast",
+            "gpt-6.3-astra",
+            true,
+            Some("priority"),
+        ),
         ("opus", "gpt-6-sol", true, None),
         (
             "gpt-6-astra-ultrafast",
@@ -210,6 +216,7 @@ async fn catalog_drives_discovery_routing_tiers_and_lanes_in_actual_process() {
         ("gpt-test-future-fast", "gpt-test-future"),
         ("gpt-6.2-sol-fast", "gpt-6.2-sol"),
         ("gpt-6.2-astra-fast", "gpt-6.2-astra"),
+        ("gpt-6.3-astra-fast", "gpt-6.3-astra"),
     ] {
         for route in ["/v1/messages", "/v1/chat/completions"] {
             let mut request = json!({"model":requested,"stream":false,
@@ -333,7 +340,7 @@ async fn catalog_drives_discovery_routing_tiers_and_lanes_in_actual_process() {
         .unwrap();
     assert!(!listing.contains("gpt-test-added"));
     assert!(listing.contains("gpt-6.1-terra"));
-    for model in ["gpt-6.2-sol", "gpt-6.2-astra"] {
+    for model in ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"] {
         assert!(listing.contains(model), "{model}");
         assert!(listing.contains(&format!("{model}-fast")), "{model}");
         assert!(!listing.contains(&format!("{model}-ultrafast")), "{model}");

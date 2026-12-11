@@ -1,5 +1,8 @@
 use crate::{
-    anthropic::{MAX_ANTHROPIC_REQUEST_BYTES, MessagesRequest, json_error, local_text_message},
+    anthropic::{
+        MAX_ANTHROPIC_REQUEST_BYTES, MessagesRequest, json_error, local_text_message,
+        schema::ServerToolReview,
+    },
     brave,
     logging::{Logger, REDACT_KEYS, create_logger},
     monitor::{DeliveryEvent, EndpointKind, MonitorHandle},
@@ -53,6 +56,49 @@ use uuid::Uuid;
 const CLAUDE_AUTO_REVIEW_SYSTEM_PREFIX: &str =
     "You are a security monitor for autonomous AI coding agents.";
 const CODEX_AUTO_REVIEW_MODEL: &str = "gpt-6-luna";
+const SERVER_REVIEW_BETA: &str = "dangerous-tool-use";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ServerReviewSignals {
+    beta: bool,
+    safeguards: bool,
+}
+
+impl ServerReviewSignals {
+    fn requested(self) -> bool {
+        self.beta || self.safeguards
+    }
+
+    fn partial(self) -> bool {
+        self.beta != self.safeguards
+    }
+}
+
+fn server_review_signals(headers: &http::HeaderMap, body: &MessagesRequest) -> ServerReviewSignals {
+    let beta = headers
+        .get_all("anthropic-beta")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .any(|token| {
+            token == SERVER_REVIEW_BETA
+                || token
+                    .strip_prefix(SERVER_REVIEW_BETA)
+                    .and_then(|suffix| suffix.strip_prefix('-'))
+                    .is_some_and(|version| !version.is_empty())
+        });
+    let safeguards = body
+        .extra
+        .get("safeguards")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item.get("type").and_then(Value::as_str) == Some("dangerous_tool_use"))
+        });
+    ServerReviewSignals { beta, safeguards }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AutoReviewRoute {
@@ -74,17 +120,19 @@ fn is_claude_auto_review_request(body: &crate::anthropic::schema::MessagesReques
         return false;
     }
 
-    body.extra
-        .get("system")
-        .and_then(Value::as_array)
-        .is_some_and(|blocks| {
-            blocks.iter().any(|block| {
-                block
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .is_some_and(|text| text.starts_with(CLAUDE_AUTO_REVIEW_SYSTEM_PREFIX))
-            })
-        })
+    body.extra.get("system").is_some_and(|system| {
+        review_system_text(system).any(|text| text.starts_with(CLAUDE_AUTO_REVIEW_SYSTEM_PREFIX))
+    })
+}
+
+fn review_system_text(system: &Value) -> impl Iterator<Item = &str> {
+    system.as_str().into_iter().chain(
+        system
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|block| block.get("text")?.as_str()),
+    )
 }
 
 fn brave_auto_review_reply(body: &MessagesRequest) -> Option<&'static str> {
@@ -97,12 +145,8 @@ fn brave_auto_review_reply(body: &MessagesRequest) -> Option<&'static str> {
         _ => {}
     }
 
-    let system = body.extra.get("system")?.as_array()?;
     let mut output_lines = None;
-    for text in system
-        .iter()
-        .filter_map(|block| block.get("text")?.as_str())
-    {
+    for text in review_system_text(body.extra.get("system")?) {
         let Some(section) = text
             .rsplit_once("\n## Output Format\n")
             .map(|(_, section)| section)
@@ -1982,6 +2026,23 @@ async fn dispatch_request_inner(
 
     body.bypass_provider_model_override = auto_review_route.is_some() && provider.name() == "codex";
 
+    let server_review_requested = if is_ordinary && provider.name() == "codex" {
+        let signals = server_review_signals(&headers, &body);
+        if signals.requested() && signals.partial() {
+            log.info(
+                "partial_server_review_request",
+                Some(Map::from_iter([
+                    ("reqId".to_owned(), json!(&req_id)),
+                    ("beta".to_owned(), json!(signals.beta)),
+                    ("safeguards".to_owned(), json!(signals.safeguards)),
+                ])),
+            );
+        }
+        signals.requested()
+    } else {
+        false
+    };
+
     if let Some(route) = auto_review_route.as_ref() {
         log.info(
             "auto-review route selected",
@@ -2019,6 +2080,17 @@ async fn dispatch_request_inner(
     );
     if let (Some(message), Some(reason)) = (notice_target, notice) {
         brave::insert_notice(message, &reason);
+    }
+    if server_review_requested {
+        body.server_tool_review = Some(
+            if conversation_identity.is_some()
+                && current.as_ref().is_some_and(|state| state.brave_enabled)
+            {
+                ServerToolReview::Brave
+            } else {
+                ServerToolReview::Check
+            },
+        );
     }
     if !count_tokens
         && provider.name() == "codex"
@@ -3081,7 +3153,10 @@ mod request_id_header_tests {
 
 #[cfg(test)]
 mod auto_review_tests {
-    use super::{apply_auto_review_model, headers_to_record, is_claude_auto_review_request};
+    use super::{
+        apply_auto_review_model, brave_auto_review_reply, headers_to_record,
+        is_claude_auto_review_request, server_review_signals,
+    };
     use crate::anthropic::schema::MessagesRequest;
     use crate::request_identity::{CLAUDE_AGENT_HEADER, CLAUDE_PARENT_AGENT_HEADER};
     use http::{HeaderMap, HeaderValue};
@@ -3097,6 +3172,70 @@ mod auto_review_tests {
             "tools": tools
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn server_review_signals_matches_only_beta_token_family() {
+        let body = request("", true, json!([]));
+        for (beta, expected) in [
+            ("claude-code-20250219, dangerous-tool-use-2026-09-03", true),
+            ("dangerous-tool-use-2027-01-15, bogus-beta", true),
+            ("dangerous-tool-use", true),
+            (
+                "claude-code-20250219, not-dangerous-tool-use-2026-09-03",
+                false,
+            ),
+            (
+                "dangerous-tool-useful-2026-09-03, dangerous-tool-use-",
+                false,
+            ),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.append(
+                "anthropic-beta",
+                HeaderValue::from_static("interleaved-thinking-2025-05-14"),
+            );
+            headers.append("anthropic-beta", HeaderValue::from_static(beta));
+            let signals = server_review_signals(&headers, &body);
+            assert_eq!(signals.beta, expected, "{beta}");
+            assert_eq!(signals.requested(), expected, "{beta}");
+            assert_eq!(signals.partial(), expected, "{beta}");
+        }
+    }
+
+    #[test]
+    fn server_review_signals_supports_each_half_and_ignores_message_text() {
+        let mut body = request("dangerous-tool-use-2026-09-03", true, json!([]));
+        let mut headers = HeaderMap::new();
+        for (beta, safeguards, requested, partial) in [
+            (false, json!([]), false, false),
+            (false, json!([{"type":"dangerous_tool_use"}]), true, true),
+            (true, json!([{"type":"dangerous_tool_use"}]), true, false),
+            (true, json!([{"type":"unrelated"}]), true, true),
+            (false, json!([{"type":"unrelated"}]), false, false),
+            (false, json!({"type":"dangerous_tool_use"}), false, false),
+        ] {
+            headers.clear();
+            if beta {
+                headers.insert(
+                    "anthropic-beta",
+                    HeaderValue::from_static("dangerous-tool-use-2026-09-03"),
+                );
+            }
+            body.extra.insert("safeguards".into(), safeguards);
+            let signals = server_review_signals(&headers, &body);
+            assert_eq!(signals.requested(), requested);
+            assert_eq!(signals.partial(), partial);
+        }
+    }
+
+    #[test]
+    fn string_system_supports_legacy_review_and_brave() {
+        let system = "You are a security monitor for autonomous AI coding agents.\n\n## Output Format\n<block>no</block>";
+        let mut body = request(system, false, json!([]));
+        body.extra.insert("system".into(), json!(system));
+        assert!(is_claude_auto_review_request(&body));
+        assert_eq!(brave_auto_review_reply(&body), Some("<block>no</block>"));
     }
 
     #[test]

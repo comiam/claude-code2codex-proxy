@@ -169,6 +169,7 @@ pub fn parse_request(
             stream: true,
             bypass_provider_model_override: false,
             proxy_speed_snapshot: None,
+            server_tool_review: None,
             extra,
         },
         requested_model,

@@ -67,7 +67,7 @@ All keys are optional. An unreadable file, malformed JSON, or incompatible field
 | `PORT` | `port` | `18765` | Listener port. |
 | `CCP_CONFIG_DIR` | none | Platform config directory | Replaces the configuration and file-backed auth root. |
 | `CCP_ALIAS_PROVIDER` | `aliasProvider` | `codex` | Routes recognized Anthropic-style aliases through `codex` or `kimi`. |
-| `CCP_AUTO_REVIEW_MODEL` | `autoReviewModel` | `gpt-6-luna` for Codex | Routes Claude Code's non-streaming, tool-free Bash security-review classifier through a registered model. |
+| `CCP_AUTO_REVIEW_MODEL` | `autoReviewModel` | `gpt-6-luna` for Codex | Routes Claude Code's separate, non-streaming security classifier requests through a registered model. |
 | `CCP_LOG_STDERR` | `log.stderr` | `false` | Mirrors logs to stderr when present in the environment, regardless of its value. |
 | `CCP_LOG_VERBOSE` | `log.verbose` | `false` | Preserves full string fields in structured logs when present, regardless of its value. |
 | `CCP_TRAFFIC_LOG` | none | `false` | Enables full request captures for `1`, `true`, or `yes`. |
@@ -75,7 +75,7 @@ All keys are optional. An unreadable file, malformed JSON, or incompatible field
 
 `CCP_CONFIG_DIR` affects `config.json` and file-backed provider auth. It does not relocate the state directory.
 
-Auto-review routing resolves the classifier's requested model first, not the main conversation's model. Recognized Claude aliases follow Codex/Kimi session affinity or `aliasProvider`; Grok and other providers do not establish alias affinity. Codex auto-review classifier requests use `gpt-6-luna` by default. Requests routed through other providers retain their requested model. `CCP_AUTO_REVIEW_MODEL` or `autoReviewModel` selects an explicit registered model for all detected classifier requests without changing the session's provider affinity. Normal messages, streaming requests, tool-using requests, and token counting retain their requested model.
+Separate auto-review requests resolve the classifier's requested model. Recognized Claude aliases follow Codex/Kimi session affinity or `aliasProvider`. Codex classifier requests use `gpt-6-luna` by default. Requests routed through other providers retain their requested model. `CCP_AUTO_REVIEW_MODEL` or `autoReviewModel` selects an explicit registered model for these requests. Ordinary messages retain their generation model.
 
 ## Outbound proxies
 
@@ -133,6 +133,25 @@ Socket reuse is fixed when the client is created. Cache limits are resolved once
 For a larger idle pool, set `websocketIdleCap` to `128` and `websocketIdleTtlMs` to `600000`; the default thirty-minute absolute age still applies. Continuation defaults are 8 MiB per owner (`8388608`) and 128 MiB total (`134217728`). Explicit `previousResponseId:false` retains independent socket reuse with full input; explicit `websocketReuse:false` disables both.
 
 Continuation accounting includes serialized logical input/output, the retained prompt signature, and response ID. Claude Messages compaction retains no separate native history or summary registry; the client supplies its saved text summary on subsequent turns. Evicting a continuation transcript disables delta eligibility and preserves a compatible healthy socket; the next request carries its complete logical history. Cache eviction preserves active leases and turn fences. Inactive owner metadata is retained for at most thirty minutes and up to 10,000 owners; active reservations may temporarily exceed this metadata count without imposing a generation queue. These limits exclude allocator overhead, socket/TLS buffers, active requests, and other queues, and do not bound process RSS.
+
+### Server-side tool review
+
+Ordinary Codex `/v1/messages` requests activate review through the
+`dangerous-tool-use` beta family, a `dangerous_tool_use` entry in `safeguards`, or
+both. The proxy uses its existing Codex endpoint and sign-in for internal
+review HTTP requests. `codex.transport` controls generation independently.
+The public Responses API can stay disabled. Reviews use the current Codex quota.
+Cache hits depend on the upstream and do not affect how verdicts are interpreted.
+
+The proxy binds each verdict to the tool call's ID and final arguments. A
+missing, incomplete or timed-out verdict leaves that action unapproved.
+`/brave <reason>` skips the proxy's check for the current session.
+`/brave off` resumes review. Claude Code continues to apply its permission
+rules and sandbox.
+
+`codex_tool_review` events record the request ID, duration, outcome and any
+available token usage. `brave_skip` records a session decision.
+The internal review prompt and arguments are excluded from traffic capture.
 
 ## Kimi
 

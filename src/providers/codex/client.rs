@@ -356,16 +356,16 @@ pub type CodexHttpEventReceiver =
 const MAX_HTTP_SSE_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Default)]
-struct HttpSseDecoder {
+pub(super) struct HttpSseDecoder {
     frame: Vec<u8>,
     line_start: usize,
     skip_lf: bool,
-    pending_error: Option<CodexError>,
+    pub(super) pending_error: Option<CodexError>,
 }
 
-struct DecodedHttpSseEvent {
+pub(super) struct DecodedHttpSseEvent {
     event: Option<String>,
-    payload: Option<serde_json::Value>,
+    pub(super) payload: Option<serde_json::Value>,
 }
 
 struct HttpEventStreamState {
@@ -380,7 +380,7 @@ struct HttpEventStreamState {
 }
 
 impl HttpSseDecoder {
-    fn push(&mut self, input: &[u8]) -> Result<Vec<DecodedHttpSseEvent>, CodexError> {
+    pub(super) fn push(&mut self, input: &[u8]) -> Result<Vec<DecodedHttpSseEvent>, CodexError> {
         let mut events = Vec::new();
         for &byte in input {
             if self.skip_lf {
@@ -411,7 +411,7 @@ impl HttpSseDecoder {
         Ok(events)
     }
 
-    fn finish(&self) -> Result<(), CodexError> {
+    pub(super) fn finish(&self) -> Result<(), CodexError> {
         if self.frame.is_empty() {
             Ok(())
         } else {

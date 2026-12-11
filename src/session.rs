@@ -168,13 +168,19 @@ impl SessionStore {
     }
 
     fn existing_session(&mut self, id: &str, now: u64) -> Option<SessionState> {
-        let state = self.map.get(id).cloned()?;
+        let state = self.map.get_mut(id)?;
         if now.saturating_sub(state.last_seen) > SESSION_IDLE_TTL_MS {
-            self.map.remove(id);
-            self.order.retain(|item| item != id);
-            return None;
+            if !state.brave_enabled {
+                self.map.remove(id);
+                self.order.retain(|item| item != id);
+                return None;
+            }
+            // Only /brave (including any undelivered notice) survives inactivity.
+            state.seq = 0;
+            state.affinity_provider = None;
+            state.proxy_speed = None;
         }
-        Some(state)
+        Some(state.clone())
     }
 }
 
@@ -347,6 +353,45 @@ mod tests {
         );
         assert_eq!(renewed.proxy_speed, None);
         assert_eq!(renewed.seq, 1);
+    }
+
+    #[test]
+    fn only_brave_survives_idle_until_disabled() {
+        let mut store = SessionStore::default();
+        let enabled = store.record_request(
+            "a",
+            None,
+            "codex",
+            "gpt-5.6-sol",
+            SessionUpdate {
+                update_affinity: true,
+                proxy_speed: Some(ProxySpeedMode::Ultrafast),
+                brave: Some(BraveCommand::Enable("reason".into())),
+            },
+            1,
+        );
+        let later = 2 * SESSION_IDLE_TTL_MS;
+        let idle = store.existing_session("a", later).expect("brave session");
+        assert!(idle.brave_enabled);
+        assert_eq!(idle.brave_notice.as_deref(), Some("reason"));
+        assert_eq!(idle.proxy_speed, None);
+        assert_eq!(idle.affinity_provider, None);
+        assert_eq!(idle.seq, 0);
+
+        let disabled = store.record_request(
+            "a",
+            Some(&enabled),
+            "",
+            "",
+            SessionUpdate {
+                brave: Some(BraveCommand::Disable),
+                ..SessionUpdate::default()
+            },
+            later,
+        );
+        assert!(!disabled.brave_enabled);
+        assert!(disabled.brave_notice.is_none());
+        assert!(store.existing_session("a", 2 * later).is_none());
     }
 
     #[test]

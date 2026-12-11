@@ -12,6 +12,7 @@ pub mod rate_limits;
 pub mod request_summary;
 pub mod search;
 mod timing;
+mod tool_review;
 pub mod transcription;
 pub mod translate;
 pub mod websocket;
@@ -440,18 +441,19 @@ impl CodexProvider {
         );
 
         let client = self.client.clone();
+        let review = tool_review::Review::from_request(&body, conversation_identity.as_ref());
         if let Some(monitor) = ctx.monitor.as_ref() {
             monitor.upstream_started(&ctx.req_id);
         }
         if want_stream {
             let stream_request = Arc::new(translated);
             let response = live_stream_response(
-                client,
+                client.clone(),
                 message_id,
                 model,
-                ctx,
+                ctx.clone(),
                 stream_request,
-                continuation,
+                continuation.clone(),
                 configured_transport,
                 tail_is_successful_tool_result(&body),
             )
@@ -480,7 +482,10 @@ impl CodexProvider {
                     ),
                 ])),
             );
-            return response;
+            return match review {
+                Some(review) => review.stream(response, client, ctx, continuation),
+                None => response,
+            };
         }
 
         let request_continuation = continuation.clone();
@@ -671,7 +676,22 @@ impl CodexProvider {
                 model,
                 ctx.traffic.as_deref(),
             ) {
-                Ok(json) => {
+                Ok(mut json) => {
+                    if body.bypass_provider_model_override {
+                        apply_legacy_review_stop(&body, &mut json);
+                    }
+                    if let Some(review) = review {
+                        let mut cleanup =
+                            LiveRequestStateCleanup::new(request_continuation.clone());
+                        if review.apply_json(&mut json, &client, &ctx).await.is_err() {
+                            return json_error(
+                                StatusCode::BAD_GATEWAY,
+                                "api_error",
+                                "Could not finish reviewing tool calls",
+                            );
+                        }
+                        cleanup.disarm();
+                    }
                     if let Some(monitor) = ctx.monitor.as_ref() {
                         monitor.usage_updated(
                             &ctx.req_id,
@@ -696,6 +716,49 @@ impl CodexProvider {
             }
         }
     }
+}
+
+fn apply_legacy_review_stop(body: &MessagesRequest, response: &mut serde_json::Value) {
+    let Some(stops) = body
+        .extra
+        .get("stop_sequences")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return;
+    };
+    let Some(content) = response["content"].as_array_mut() else {
+        return;
+    };
+    let text: String = content
+        .iter()
+        .filter(|block| block["type"] == "text")
+        .filter_map(|block| block["text"].as_str())
+        .collect();
+    let Some((mut bytes, stop)) = stops
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .filter(|stop| !stop.is_empty())
+        .filter_map(|stop| text.find(stop).map(|index| (index, stop)))
+        .min_by_key(|(index, _)| *index)
+    else {
+        return;
+    };
+    for index in 0..content.len() {
+        if content[index]["type"] != "text" {
+            continue;
+        }
+        let Some(block_text) = content[index]["text"].as_str() else {
+            continue;
+        };
+        if bytes < block_text.len() {
+            content[index]["text"] = block_text[..bytes].into();
+            content.truncate(index + 1);
+            break;
+        }
+        bytes -= block_text.len();
+    }
+    response["stop_reason"] = "stop_sequence".into();
+    response["stop_sequence"] = stop.into();
 }
 
 #[async_trait]

@@ -25,6 +25,7 @@ pub const ALLOWED_MODELS: &[&str] = &[
     "gpt-6.1-terra",
     "gpt-6.2-sol",
     "gpt-6.2-astra",
+    "gpt-6.3-astra",
 ];
 
 pub const MODEL_ALIASES: &[(&str, &str)] = &[
@@ -212,6 +213,7 @@ pub fn uses_responses_lite(model: &str) -> bool {
             | "gpt-6.1-terra"
             | "gpt-6.2-sol"
             | "gpt-6.2-astra"
+            | "gpt-6.3-astra"
     ) || (!ALLOWED_MODELS.contains(&model)
         && catalog_model(model)
             .is_some_and(|entry| entry.supported_in_api && entry.use_responses_lite))
