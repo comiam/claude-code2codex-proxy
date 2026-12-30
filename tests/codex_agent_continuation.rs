@@ -2604,6 +2604,58 @@ async fn assert_buffered_error_contract(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn automatic_and_focused_compact_get_long_idle_budget_even_before_system_date() {
+    let _environment_lock = env_lock().await;
+    let state = TempDir::new().unwrap();
+    let _state = EnvGuard::set("XDG_STATE_HOME", state.path());
+    let _effort = EnvGuard::unset("CCP_COMPACT_EFFORT");
+    let mut harness = TestHarness::start().await;
+    let identity = IdentityHeaders::main(&unique("compact-date"));
+    let prompt = concat!(
+        "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n",
+        "Your task is to create a detailed summary of the conversation so far."
+    );
+    for (text, effort) in [
+        (prompt.to_owned(), "low"),
+        (format!("{prompt}\nFocus on pending work."), "low"),
+        ("Continue normally.".to_owned(), "xhigh"),
+    ] {
+        let mut body = messages_body(
+            true,
+            vec![
+                message("assistant", "previous reply"),
+                json!({"role":"user","content":[{"type":"text","text":text}]}),
+                message("system", "Today's date is 2026-12-21."),
+            ],
+        );
+        body["output_config"] = json!({"effort":"xhigh"});
+        let sent = harness
+            .round_trip_any(body, identity.clone(), &unique("reply"), "done")
+            .await;
+        assert_eq!(sent.body["reasoning"]["effort"], effort);
+        assert!(
+            sent.body["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["content"][0]["text"] == text)
+        );
+    }
+    assert!(claude_code_proxy::logging::flush_diagnostics(
+        Duration::from_secs(2)
+    ));
+    let log = std::fs::read_to_string(claude_code_proxy::logging::log_file()).unwrap();
+    let budgets: Vec<_> = log
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|row| row["msg"] == "websocket_request_sent")
+        .map(|row| row["fields"]["idleTimeoutMs"].as_u64().unwrap())
+        .collect();
+    assert_eq!(budgets, [1_200_000, 1_200_000, 420_000]);
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn text_compact_resumes_on_same_socket_with_fresh_short_input() {
     let _environment_lock = env_lock().await;
     let mut harness = TestHarness::start().await;

@@ -546,6 +546,8 @@ impl From<CodexError> for CodexRequestFailure {
 const MAX_BUFFERED_TRANSPORT_RETRIES: u32 = 3;
 const MAX_BUFFERED_TRANSPORT_ATTEMPTS: u32 = MAX_BUFFERED_TRANSPORT_RETRIES + 1;
 const HTTP_RESPONSE_BODY_IDLE_TIMEOUT_MS: u64 = 300_000;
+const MESSAGES_RESPONSE_IDLE_TIMEOUT_MS: u64 = 7 * 60 * 1000;
+const COMPACT_RESPONSE_IDLE_TIMEOUT_MS: u64 = 20 * 60 * 1000;
 const IMAGE_HEADER_TIMEOUT_MS: u64 = 300_000;
 /// Marks the error raised when the wait for the Codex response headers runs
 /// out, so the retry classifiers can tell it apart from a transport failure.
@@ -713,18 +715,20 @@ fn test_websocket_http_client() -> reqwest::Client {
         .expect("failed to create test WebSocket HTTP client")
 }
 
+#[derive(Clone)]
 pub struct CodexHttpClient {
     client: reqwest::Client,
     native_client: reqwest::Client,
     websocket_client: reqwest::Client,
-    websocket_proxy_config: super::websocket::WebSocketProxyConfig,
+    websocket_proxy_config: Arc<super::websocket::WebSocketProxyConfig>,
     auto_http_fallback_enabled: bool,
     websocket_reuse: bool,
     early_reasoning: bool,
-    auth_manager: CodexAuthManager<DefaultCodexAuthStore>,
+    auth_manager: Arc<CodexAuthManager<DefaultCodexAuthStore>>,
     base_url: String,
     header_timeout_ms: u64,
     body_idle_timeout_ms: u64,
+    websocket_idle_timeout_ms: u64,
 }
 
 impl Default for CodexHttpClient {
@@ -751,14 +755,15 @@ impl CodexHttpClient {
                 .expect("failed to create HTTP client"),
             native_client: native_http_client(&proxy_environment),
             websocket_client: websocket_http_client(&proxy_environment),
-            websocket_proxy_config: proxy_environment.websocket_proxy_config(),
+            websocket_proxy_config: Arc::new(proxy_environment.websocket_proxy_config()),
             auto_http_fallback_enabled: true,
             websocket_reuse: config::codex_websocket_reuse(),
             early_reasoning: false,
-            auth_manager: CodexAuthManager::new(file_store()),
+            auth_manager: Arc::new(CodexAuthManager::new(file_store())),
             base_url: config::codex_base_url(CODEX_API_ENDPOINT),
             header_timeout_ms: timeout_ms,
             body_idle_timeout_ms: HTTP_RESPONSE_BODY_IDLE_TIMEOUT_MS,
+            websocket_idle_timeout_ms: super::websocket::WEBSOCKET_IDLE_TIMEOUT_MS,
         }
     }
 
@@ -774,15 +779,16 @@ impl CodexHttpClient {
         Self {
             native_client: native_http_client(&proxy_environment),
             websocket_client: websocket_http_client(&proxy_environment),
-            websocket_proxy_config,
+            websocket_proxy_config: Arc::new(websocket_proxy_config),
             auto_http_fallback_enabled,
             websocket_reuse: config::codex_websocket_reuse(),
             early_reasoning: false,
             client,
-            auth_manager,
+            auth_manager: Arc::new(auth_manager),
             base_url,
             header_timeout_ms: config::codex_header_timeout_ms(),
             body_idle_timeout_ms: HTTP_RESPONSE_BODY_IDLE_TIMEOUT_MS,
+            websocket_idle_timeout_ms: super::websocket::WEBSOCKET_IDLE_TIMEOUT_MS,
         }
     }
 
@@ -796,16 +802,32 @@ impl CodexHttpClient {
         Self {
             native_client: test_native_http_client(),
             websocket_client: test_websocket_http_client(),
-            websocket_proxy_config: super::websocket::WebSocketProxyConfig::direct(),
+            websocket_proxy_config: Arc::new(super::websocket::WebSocketProxyConfig::direct()),
             auto_http_fallback_enabled: true,
             websocket_reuse: config::codex_websocket_reuse(),
             early_reasoning: false,
             client,
-            auth_manager: CodexAuthManager::new(file_store()),
+            auth_manager: Arc::new(CodexAuthManager::new(file_store())),
             base_url,
             header_timeout_ms,
             body_idle_timeout_ms,
+            websocket_idle_timeout_ms: super::websocket::WEBSOCKET_IDLE_TIMEOUT_MS,
         }
+    }
+
+    /// Messages have their own idle budgets. Share auth and connection pools
+    /// without changing the defaults used by search or media requests.
+    pub(super) fn for_messages(&self, compact: bool) -> Arc<Self> {
+        let idle_timeout_ms = if compact {
+            COMPACT_RESPONSE_IDLE_TIMEOUT_MS
+        } else {
+            MESSAGES_RESPONSE_IDLE_TIMEOUT_MS
+        };
+        Arc::new(Self {
+            body_idle_timeout_ms: idle_timeout_ms,
+            websocket_idle_timeout_ms: idle_timeout_ms,
+            ..self.clone()
+        })
     }
 
     pub(crate) fn websocket_reuse(&self) -> bool {
@@ -1840,6 +1862,7 @@ impl CodexHttpClient {
                         body,
                         ctx,
                         active_continuation.as_ref(),
+                        self.websocket_idle_timeout_ms,
                     )
                     .await
                     {
@@ -1866,6 +1889,7 @@ impl CodexHttpClient {
                         body,
                         ctx,
                         active_continuation.as_ref(),
+                        self.websocket_idle_timeout_ms,
                     )
                     .await
                     {
@@ -2153,6 +2177,7 @@ impl CodexHttpClient {
                 &body,
                 &ctx,
                 continuation.as_ref(),
+                self.websocket_idle_timeout_ms,
             );
             let mut stream = tokio::select! {
                 biased;
@@ -3785,6 +3810,64 @@ mod tests {
         let client = http_test_client(base_url, 100);
         client.auth_manager().set_test_auth(http_test_auth());
         client
+    }
+
+    #[tokio::test]
+    async fn compact_response_idle_budget_is_request_local() {
+        let base = Arc::new(http_test_client("http://localhost".into(), 300_000));
+        let compact = base.for_messages(true);
+        let ordinary = base.for_messages(false);
+        assert_eq!(compact.body_idle_timeout_ms(), 1_200_000);
+        assert_eq!(ordinary.body_idle_timeout_ms(), 420_000);
+        assert_eq!(compact.header_timeout_ms, ordinary.header_timeout_ms);
+        assert_eq!(base.body_idle_timeout_ms(), 300_000);
+        assert!(Arc::ptr_eq(&compact.auth_manager, &ordinary.auth_manager));
+        assert!(Arc::ptr_eq(
+            &compact.websocket_proxy_config,
+            &ordinary.websocket_proxy_config
+        ));
+    }
+
+    #[tokio::test]
+    async fn compact_websocket_idle_budget_applies_after_response_created() {
+        for (compact, expected_ms) in [(true, 1_200_000_u64), (false, 420_000)] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (done, hold) = tokio::sync::oneshot::channel();
+            let peer = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+                next_websocket_json(&mut ws).await;
+                ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                    r#"{"type":"response.created"}"#.into(),
+                ))
+                .await
+                .unwrap();
+                hold.await.unwrap();
+            });
+            let client = Arc::new(authenticated_http_test_client(format!(
+                "http://{addr}/responses"
+            )));
+            let mut events = client
+                .for_messages(compact)
+                .stream_codex_websocket_events(&buffered_test_request(), &http_test_context(), None)
+                .await
+                .unwrap();
+            assert_eq!(
+                events.recv().await.unwrap().unwrap()["type"],
+                "response.created"
+            );
+            // Pause only after the real socket handshake and the first upstream event.
+            tokio::time::pause();
+            let err = events.recv().await.unwrap().unwrap_err();
+            tokio::time::resume();
+            assert_eq!(
+                err.message,
+                format!("WebSocket idle timeout after {expected_ms}ms")
+            );
+            done.send(()).unwrap();
+            peer.await.unwrap();
+        }
     }
 
     async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Vec<u8> {

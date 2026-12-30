@@ -1216,6 +1216,7 @@ pub(super) async fn codex_websocket_responses_stream(
     body: &super::translate::request::ResponsesRequest,
     ctx: &RequestContext,
     reservation: Option<&ContinuationReservation>,
+    idle_timeout_ms: u64,
 ) -> Result<CodexWebSocketEventStream, CodexError> {
     let mut ready = prepare_codex_websocket(
         websocket_client,
@@ -1226,7 +1227,7 @@ pub(super) async fn codex_websocket_responses_stream(
         ctx.traffic.clone(),
         reservation,
         WEBSOCKET_CONNECT_TIMEOUT_MS,
-        WEBSOCKET_IDLE_TIMEOUT_MS,
+        idle_timeout_ms,
     )
     .await?;
     // Checkout and origin-affinity checks happen before allocating the selected wire input.
@@ -1260,6 +1261,7 @@ pub(super) fn start_codex_websocket_events(
         "requestMode": if body_value.get("previous_response_id").and_then(serde_json::Value::as_str).is_some() {"delta"} else {"full"},
         "wireInputItems":body_value.get("input").and_then(serde_json::Value::as_array).map(Vec::len),
         "wireBytes":body_json.len(),
+        "idleTimeoutMs":ready.idle_timeout_ms,
         "continuationReason":reservation.and_then(|r|r.candidate().disabled_reason.as_deref()).unwrap_or("eligible"),
     }).as_object().unwrap().clone());
     if let Some(tc) = ready.traffic.as_deref() {

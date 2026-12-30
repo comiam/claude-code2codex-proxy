@@ -247,7 +247,8 @@ impl CodexProvider {
                 ),
             );
         }
-        if !is_compact_messages_request(&body) && search::is_standalone_search_request(&body) {
+        let is_compact = is_compact_messages_request(&body);
+        if !is_compact && search::is_standalone_search_request(&body) {
             if let Err(error) = validate_tool_registration(&body) {
                 return json_error(
                     StatusCode::BAD_REQUEST,
@@ -367,7 +368,7 @@ impl CodexProvider {
             previous_response_id_enabled,
             self.client.websocket_reuse(),
         );
-        let continuation = if is_compact_messages_request(&body) {
+        let continuation = if is_compact {
             continuation.without_transcript_recording()
         } else {
             continuation
@@ -384,11 +385,7 @@ impl CodexProvider {
                 ("reqId".to_string(), serde_json::json!(&req_id)),
                 (
                     "requestKind".to_string(),
-                    serde_json::json!(if is_compact_messages_request(&body) {
-                        "compact"
-                    } else {
-                        "messages"
-                    }),
+                    serde_json::json!(if is_compact { "compact" } else { "messages" }),
                 ),
                 ("transport".to_string(), serde_json::json!(transport)),
                 ("model".to_string(), serde_json::json!(&resolved.model)),
@@ -440,7 +437,7 @@ impl CodexProvider {
             ])),
         );
 
-        let client = self.client.clone();
+        let client = self.client.for_messages(is_compact);
         let review = tool_review::Review::from_request(&body, conversation_identity.as_ref());
         if let Some(monitor) = ctx.monitor.as_ref() {
             monitor.upstream_started(&ctx.req_id);

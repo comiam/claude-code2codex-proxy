@@ -448,8 +448,15 @@ fn is_compact_message_content(content: &Value) -> bool {
 }
 
 pub(crate) fn is_compact_messages_request(request: &MessagesRequest) -> bool {
+    // The CLI can append system metadata (e.g. today's date) after the
+    // summary instruction. Never search past a later user or assistant turn.
+    let last_turn = request
+        .messages
+        .iter()
+        .rev()
+        .find(|msg| msg.role != "system");
     is_compact_request(flatten_system_text(request.extra.get("system")).as_deref())
-        || request.messages.last().is_some_and(|message| {
+        || last_turn.is_some_and(|message| {
             message.role == "user" && is_compact_message_content(&message.content)
         })
 }
@@ -2427,6 +2434,38 @@ mod tests {
         .unwrap();
 
         assert!(is_compact_messages_request(&req));
+    }
+
+    #[test]
+    fn compact_prompt_before_trailing_system_metadata_is_still_the_current_turn() {
+        // Claude Code 2.1.353 may append a date on resume. Neither automatic
+        // nor focused compaction needs a literal slash command on the wire.
+        for focus in ["", "\nFocus on the remaining work."] {
+            let prompt = format!("{COMPACT_MESSAGE_PREFIX}\n\n{COMPACT_MESSAGE_TASK}.{focus}");
+            let mut req: MessagesRequest = serde_json::from_value(json!({
+                "system": "You are Claude Code.",
+                "messages": [
+                    {"role":"assistant", "content":"previous reply"},
+                    {"role":"user", "content":[{"type":"text", "text":prompt}]},
+                    {"role":"system", "content":[{"type":"text", "text":"Today's date is 2026-12-21."}]}
+                ]
+            }))
+            .unwrap();
+            assert!(is_compact_messages_request(&req));
+            req.messages.push(
+                serde_json::from_value(json!({"role":"system", "content":"Metadata"})).unwrap(),
+            );
+            assert!(is_compact_messages_request(&req));
+            for role in ["assistant", "user"] {
+                req.messages.insert(
+                    2,
+                    serde_json::from_value(json!({"role":role, "content":"continue normally"}))
+                        .unwrap(),
+                );
+                assert!(!is_compact_messages_request(&req));
+                req.messages.remove(2);
+            }
+        }
     }
 
     #[test]
