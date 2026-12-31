@@ -1,6 +1,6 @@
 ---
 title: Files and storage
-description: Canonical claude-code-proxy configuration, credential, device ID, log, error, traffic-capture, and service-log paths on macOS, Linux, and Windows.
+description: Canonical claude-code-proxy configuration, credential, log, error, traffic-capture, and service-log paths on macOS, Linux, and Windows.
 ---
 
 claude-code-proxy separates configuration and credentials from runtime state.
@@ -9,11 +9,11 @@ claude-code-proxy separates configuration and credentials from runtime state.
 
 | Platform | Configuration root | State root |
 | --- | --- | --- |
-| macOS | `~/.config/claude-code-proxy` | `${XDG_STATE_HOME:-~/.local/state}/claude-code-proxy` |
-| Linux | `${XDG_CONFIG_HOME:-~/.config}/claude-code-proxy` | `${XDG_STATE_HOME:-~/.local/state}/claude-code-proxy` |
-| Windows | `%APPDATA%/claude-code-proxy` | `%LOCALAPPDATA%/claude-code-proxy` |
+| Linux, macOS, Windows | `${XDG_CONFIG_HOME:-~/.config}/claude-code-proxy` | `${XDG_STATE_HOME:-~/.local/state}/claude-code-proxy` |
 
-Windows falls back to `%USERPROFILE%/AppData/Roaming` and `%USERPROFILE%/AppData/Local` when the corresponding environment variable is absent.
+Here `~` means `HOME`, or `USERPROFILE` if `HOME` is unset. The native runtime
+uses these XDG-style paths even on Windows, where they differ from the usual
+`APPDATA` and `LOCALAPPDATA` conventions. Existing profiles are not moved.
 
 `CCP_CONFIG_DIR` replaces the configuration root for the current process. It does not change the state root.
 
@@ -21,29 +21,27 @@ Windows falls back to `%USERPROFILE%/AppData/Roaming` and `%USERPROFILE%/AppData
 
 `config.json` lives directly under the configuration root. See [Configuration](configuration.md) for its schema and precedence.
 
-## Provider credentials
+## Codex credentials
 
-On macOS, Codex and Cursor use Keychain services:
+The proxy saves new logins in `<configuration-root>/codex/auth.json`. Without
+an explicit profile, it reads that file first, then the legacy
+`~/.config/claude-code-proxy/codex/auth.json` when it is a separate file. On
+macOS it can also read existing entries in the `claude-code-proxy.codex`
+Keychain service when neither file supplies credentials. The non-interactive
+system Keychain integration does not write new credentials; saves fall back to
+JSON. Refreshing a file-backed credential updates the file it was read from.
+`codex auth status` reports the source of the credential it read.
 
-- `claude-code-proxy.codex`
-- `claude-code-proxy.cursor`
+With `CCP_CONFIG_DIR` set, the proxy uses only `<CCP_CONFIG_DIR>/codex/auth.json`.
+It does not read the home-directory legacy file or Keychain, and `codex auth
+logout` only clears that explicit profile.
+The proxy owns these credentials independently of the native Codex CLI.
+File-backed credentials use restricted permissions where supported. A persistent
+`auth.json.lock` beside the credentials coordinates updates by proxy processes
+using that profile. Logout leaves the lock file in place, not the credentials.
 
-Kimi and Grok use `<configuration-root>/<provider>/auth.json` on every platform. Codex and Cursor use the same file layout on Linux and Windows. File-backed credentials are written with restrictive permissions where supported.
-
-When `CCP_CONFIG_DIR` is set, file-backed provider credentials use
-`<CCP_CONFIG_DIR>/<provider>/auth.json`, including Codex and Cursor on macOS.
-`CCP_CURSOR_AUTH_TOKEN` bypasses Cursor's local credential store for that
-process.
-
-OpenCode Go is the exception: it reads its API key from
-`CCP_OPENCODE_API_KEY`, `OPENCODE_API_KEY`, or `opencode.apiKey` in
-`config.json` and does not create a provider auth store.
-
-The proxy owns these credentials independently of native Codex, Grok, and Cursor Agent stores.
-
-## Kimi device ID
-
-Kimi stores a persistent UUID at `<configuration-root>/kimi/device_id` for file-backed setups. It is bound into the Kimi token and must remain paired with that login.
+Upgrading from a multi-provider build leaves old credential files and Keychain
+entries untouched. See [Migrate to Codex-only](../providers/choosing-a-provider.md).
 
 ## Structured log
 

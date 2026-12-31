@@ -1,6 +1,6 @@
 ---
 title: Troubleshooting
-description: Diagnose listener, authentication, model routing, streaming, context, Cursor bundle, rate-limit, logging, and traffic-capture problems.
+description: Diagnose listener, authentication, model resolution, streaming, context, rate-limit, logging, and traffic-capture problems.
 ---
 
 ## Proxy is unreachable
@@ -15,19 +15,15 @@ A healthy listener returns `{"ok":true}`. Confirm `ANTHROPIC_BASE_URL` uses the 
 
 ## Authentication error
 
-Check the provider selected by the model, then inspect its credential:
+Check the proxy's Codex credential:
 
 ```sh
 claude-code-proxy codex auth status
-claude-code-proxy kimi auth status
-claude-code-proxy grok auth status
-claude-code-proxy cursor auth status
 ```
 
-Use that provider's login command when credentials are missing or expired. Codex requires ChatGPT subscription auth, not an OpenAI API key. Each provider uses proxy-owned credentials.
-OpenCode Go has no `auth status` command; configure its API key through
-`CCP_OPENCODE_API_KEY`, `OPENCODE_API_KEY`, or `opencode.apiKey` in
-`config.json`.
+Use `claude-code-proxy codex auth login` if no valid proxy-owned credential
+is available. A ChatGPT subscription with Codex access is required; an OpenAI
+Platform API key is not a substitute.
 
 ## Model returns HTTP 400
 
@@ -35,10 +31,9 @@ Run:
 
 ```sh
 claude-code-proxy models
-claude-code-proxy models --full
 ```
 
-An unknown local ID returns a catalog in the error. A known ID can still be rejected upstream when the account, subscription, or region lacks access. Cursor's prefixed form, such as `cursor:gpt-5.5`, forces Cursor routing and avoids cross-provider collisions.
+An unknown local ID returns a catalog in the error. A known ID can still be rejected upstream when the account, subscription, or region lacks access. If upgrading, check for [obsolete model settings](../providers/choosing-a-provider.md).
 
 ## Background requests fail
 
@@ -161,18 +156,9 @@ body's lifetime. Request-start to body-finished also includes preparation.
 Keep correlation by
 `reqId` / `processId` / `attemptId`; no new IDs are assigned by these labels.
 
-## Cursor bundle cannot be found
-
-Cursor needs the installed Cursor Agent JavaScript bundle for protobuf schemas. Confirm Cursor Agent is installed, then set:
-
-```sh
-CCP_CURSOR_AGENT_BUNDLE=/path/to/cursor-agent/index.js \
-  claude-code-proxy serve
-```
-
 ## Rate limited
 
-Upstream limits are shared with other clients on the same account. Codex limit responses and Kimi HTTP 429 responses surface as HTTP 429 with `retry-after`. Wait for the indicated interval or reduce concurrent traffic.
+Upstream limits are shared with other clients on the same account. Codex quota exhaustion can return HTTP 429 with `Retry-After` when available. Wait for the indicated interval or reduce concurrent traffic.
 
 ## Find the complete error
 

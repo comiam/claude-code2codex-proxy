@@ -3,7 +3,7 @@ title: Getting started
 description: Install claude-code-proxy, authenticate with Codex, start the server, and open one working Claude Code session.
 ---
 
-This path gets one Codex-backed Claude Code session working. This fork supports compatibility only with Codex; other providers are available without guarantees and at your own risk. See [Choosing a provider](providers/choosing-a-provider.md).
+This path gets one Codex-backed Claude Code session working. If you already use an older build, see [Migrate to Codex-only](providers/choosing-a-provider.md).
 
 ## 1. Install
 
@@ -58,4 +58,4 @@ Send a prompt. The request appears in the monitor and the response streams into 
 
 The `[1m]` suffix is a Claude Code compaction hint, not a guarantee of a one-million-token context. The proxy removes it before the upstream request. Adjust the example 272,000-token compaction window to the actual model and account limit. Disabling ToolSearch does not disable normal configured MCP tools.
 
-For persistent settings, provider switching, and model discovery, continue to [Configure Claude Code](using/configure-claude-code.md) and [Models and routing](using/models-and-routing.md).
+For persistent settings and model discovery, continue to [Configure Claude Code](using/configure-claude-code.md) and [Models and routing](using/models-and-routing.md).

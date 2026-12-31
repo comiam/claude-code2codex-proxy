@@ -2,11 +2,10 @@ use serde_json::Value;
 
 use crate::traffic::TrafficCapture;
 
-use super::IncompleteResponsePolicy;
 use super::event::TranslationEvent as ReducerEvent;
 use super::reducer::{
     AnthropicUsage, UpstreamStreamError, map_codex_usage_to_anthropic,
-    translate_upstream_bytes_with_policy,
+    translate_upstream_bytes_with_request_id,
 };
 
 pub fn accumulate_response(
@@ -14,13 +13,7 @@ pub fn accumulate_response(
     message_id: &str,
     model: &str,
 ) -> Result<Value, anyhow::Error> {
-    accumulate_response_with_policy_and_traffic(
-        upstream,
-        message_id,
-        model,
-        IncompleteResponsePolicy::Error,
-        None,
-    )
+    accumulate_response_with_traffic(upstream, message_id, model, None)
 }
 
 pub fn accumulate_response_with_traffic(
@@ -29,38 +22,7 @@ pub fn accumulate_response_with_traffic(
     model: &str,
     traffic: Option<&TrafficCapture>,
 ) -> Result<Value, anyhow::Error> {
-    accumulate_response_with_policy_and_traffic(
-        upstream,
-        message_id,
-        model,
-        IncompleteResponsePolicy::Error,
-        traffic,
-    )
-}
-
-pub(crate) fn accumulate_response_with_policy(
-    upstream: &[u8],
-    message_id: &str,
-    model: &str,
-    incomplete_response_policy: IncompleteResponsePolicy,
-) -> Result<Value, anyhow::Error> {
-    accumulate_response_with_policy_and_traffic(
-        upstream,
-        message_id,
-        model,
-        incomplete_response_policy,
-        None,
-    )
-}
-
-fn accumulate_response_with_policy_and_traffic(
-    upstream: &[u8],
-    message_id: &str,
-    model: &str,
-    incomplete_response_policy: IncompleteResponsePolicy,
-    traffic: Option<&TrafficCapture>,
-) -> Result<Value, anyhow::Error> {
-    let events = match translate_upstream_bytes_with_policy(upstream, incomplete_response_policy) {
+    let events = match translate_upstream_bytes_with_request_id(upstream, None) {
         Ok((events, _)) => events,
         Err(err) => {
             write_reducer_error_capture(traffic, &err);

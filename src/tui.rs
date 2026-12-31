@@ -38,7 +38,7 @@ use crate::{
         },
     },
     paths,
-    registry::Registry,
+    registry::listed_models,
 };
 
 const TEAL: Color = Color::Rgb(78, 201, 176);
@@ -57,10 +57,9 @@ const DIM: Color = Color::Rgb(100, 104, 114);
 const SESSION_SPARKLINE_MIN_WIDTH: u16 = 170;
 const SESSION_SPARKLINE_MAX_TOKENS: u64 = 4_000;
 
-pub struct MonitorUiConfig<'a> {
+pub struct MonitorUiConfig {
     pub listen_url: String,
     pub port: u16,
-    pub registry: &'a Registry,
     pub shutdown: Option<oneshot::Sender<()>>,
     pub shutdown_complete: Option<mpsc::Receiver<()>>,
 }
@@ -74,7 +73,7 @@ pub enum MonitorExit {
 
 pub fn run_monitor(
     handle: MonitorHandle,
-    config: MonitorUiConfig<'_>,
+    config: MonitorUiConfig,
 ) -> Result<MonitorExit, anyhow::Error> {
     run_monitor_loop(
         || SnapshotUpdate::Live(handle.snapshot().into()),
@@ -87,7 +86,7 @@ pub fn run_attached_monitor(
     listen_url: String,
 ) -> Result<MonitorExit, anyhow::Error> {
     let setup_text = format!(
-        "Attached to {listen_url}\nClosing this dashboard leaves the proxy running.\nConfigure providers and authentication in the proxy service."
+        "Attached to {listen_url}\nClosing this dashboard leaves the proxy running.\nConfigure Codex authentication in the proxy service."
     );
     run_monitor_loop(
         snapshot,
@@ -100,13 +99,13 @@ pub fn run_attached_monitor(
     )
 }
 
-pub fn run_mock_monitor(port: u16, registry: &Registry) -> Result<(), anyhow::Error> {
+pub fn run_mock_monitor(port: u16) -> Result<(), anyhow::Error> {
     let mut monitor = MockMonitor::new();
     run_monitor_loop(
         move || SnapshotUpdate::Live(monitor.snapshot().into()),
         UiSession {
             listen_url: "mock://tui-demo".to_string(),
-            setup_text: mock_setup_text(port, registry),
+            setup_text: mock_setup_text(port),
             shutdown: None,
             shutdown_complete: None,
         },
@@ -121,10 +120,10 @@ struct UiSession {
     shutdown_complete: Option<mpsc::Receiver<()>>,
 }
 
-impl From<MonitorUiConfig<'_>> for UiSession {
-    fn from(config: MonitorUiConfig<'_>) -> Self {
+impl From<MonitorUiConfig> for UiSession {
+    fn from(config: MonitorUiConfig) -> Self {
         Self {
-            setup_text: setup_text(config.port, config.registry),
+            setup_text: setup_text(config.port),
             listen_url: config.listen_url,
             shutdown: config.shutdown,
             shutdown_complete: config.shutdown_complete,
@@ -695,8 +694,6 @@ fn provider_cell(value: Option<&str>) -> Cell<'static> {
     let value = value.unwrap_or("-");
     let color = match value {
         "codex" => TEAL,
-        "kimi" => Color::Rgb(190, 150, 220),
-        "cursor" => Color::Rgb(140, 170, 230),
         "-" => DIM,
         _ => DIM_WHITE,
     };
@@ -1791,28 +1788,18 @@ fn render_setup_overlay(frame: &mut ratatui::Frame<'_>, area: Rect, setup_text: 
     );
 }
 
-fn mock_setup_text(port: u16, registry: &Registry) -> String {
+fn mock_setup_text(port: u16) -> String {
     format!(
         "Mock mode uses deterministic simulated monitor traffic.\nNo proxy server is listening.\nRun `claude-code-proxy serve` to start the proxy.\n\n{}",
-        setup_text(port, registry)
+        setup_text(port)
     )
 }
 
-pub fn setup_text(port: u16, registry: &Registry) -> String {
-    let grouped = registry.grouped_models();
-    let model_summary = ["codex", "kimi", "cursor"]
-        .into_iter()
-        .filter_map(|provider| {
-            grouped
-                .get(provider)
-                .map(|models| format!("{provider}: {} models", models.len()))
-        })
-        .collect::<Vec<_>>()
-        .join("  ");
+pub fn setup_text(port: u16) -> String {
     let mut lines = vec![
         format!("Logs: {}", paths::log_file().display()),
         format!("Config: {}", paths::config_dir().display()),
-        format!("Providers: {model_summary}"),
+        format!("Codex: {} models", listed_models().len()),
     ];
     lines.push(format!(
         "export ANTHROPIC_BASE_URL=\"http://localhost:{port}\""
@@ -2680,7 +2667,7 @@ mod tests {
         let failed = state
             .recent
             .iter()
-            .position(|request| request.request_id == "req-failed-kimi")
+            .position(|request| request.request_id == "req-failed-unavailable")
             .unwrap();
 
         let detail = draw(140, 22, |frame| {
@@ -2688,9 +2675,9 @@ mod tests {
         });
         let text = buffer_text(&detail);
 
-        assert!(text.contains("req-failed-kimi"), "{text}");
+        assert!(text.contains("req-failed-unavailable"), "{text}");
         assert!(text.contains("upstream connection closed"), "{text}");
-        assert!(text.contains("req-failed-kimi.json"), "{text}");
+        assert!(text.contains("req-failed-unavailable.json"), "{text}");
     }
 
     #[test]

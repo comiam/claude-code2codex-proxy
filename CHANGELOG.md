@@ -5,6 +5,17 @@ description: Release notes for claude-code-proxy.
 
 ## Unreleased
 
+- **Breaking:** Codex is now the sole upstream. Remove Kimi, Grok, OpenCode Go,
+  and Cursor Agent integrations, CLI subcommands, model IDs, and backend settings.
+  Claude aliases always resolve to Codex; the old alias-provider selector is
+  ignored. Responses and Chat Completions remain opt-in for Codex only.
+  Replace removed models in client and auto-review settings; no local credentials,
+  Keychain entries, or other user data are migrated or removed.
+- **Breaking (Rust API):** Remove the public multi-provider API, including the
+  `Provider` and `CliHandlers` traits, provider registration, retired backend
+  modules, and `openai_compat`. The Codex-only `Registry` and server entry points
+  remain; `MessagesHandler` supports test injection, not production backend
+  registration. The HTTP routes are not a replacement for the removed Rust APIs.
 - Select a temporary Codex service tier per session with `/proxy-speed`.
 - See thinking as Codex reasoning starts and receive search answers, source links,
   and tool results through streaming responses.
@@ -12,6 +23,13 @@ description: Release notes for claude-code-proxy.
   Codex connections and continuation state.
 - See cached input tokens in the monitor.
 - Reject thinking-only Messages completions and malformed or truncated HTTP streams.
+- Opt GPT-6.2 Sol, GPT-6.2 Astra, and GPT-6.3 Astra into parallel tools with `codex.fullLane`.
+- Keep background Claude Code requests off the main Codex continuation, and
+  give each agent its own standalone search session.
+- Accept empty Codex completions after fully resolved tool calls when only
+  known passive Claude Code telemetry follows.
+- Recover safe WebSocket disconnects after a full-context retry, and report a
+  confirmed exhausted quota window when Codex closes without a terminal response.
 
 ## v0.1.48 (2026-11-01)
 

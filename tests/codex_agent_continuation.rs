@@ -1,3 +1,6 @@
+#[path = "support/isolated_codex.rs"]
+mod isolated_codex;
+
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
@@ -94,7 +97,6 @@ fn configure_environment(config_dir: &Path, upstream_url: &str) -> Vec<EnvGuard>
         EnvGuard::set("NO_PROXY", "127.0.0.1,localhost"),
         EnvGuard::set("no_proxy", "127.0.0.1,localhost"),
         EnvGuard::set("CCP_CONFIG_DIR", config_dir),
-        EnvGuard::set("CCP_ALIAS_PROVIDER", "codex"),
         EnvGuard::set("CCP_CODEX_TRANSPORT", "websocket"),
         EnvGuard::set("CCP_CODEX_BASE_URL", upstream_url),
         EnvGuard::set("CCP_CODEX_PREVIOUS_RESPONSE_ID", "1"),
@@ -198,6 +200,7 @@ impl CapturedRequest {
 enum MockOutcome {
     Frames {
         frames: Vec<Message>,
+        hold_open: Option<oneshot::Receiver<()>>,
         acknowledged: oneshot::Sender<()>,
     },
     Completion {
@@ -278,10 +281,19 @@ impl PendingRequest {
     }
 
     async fn respond_frames(self, frames: Vec<Message>) -> CapturedRequest {
+        self.respond_frames_with_hold(frames, None).await
+    }
+
+    async fn respond_frames_with_hold(
+        self,
+        frames: Vec<Message>,
+        hold_open: Option<oneshot::Receiver<()>>,
+    ) -> CapturedRequest {
         let (acknowledged, acknowledgement) = oneshot::channel();
         self.outcome
             .send(MockOutcome::Frames {
                 frames,
+                hold_open,
                 acknowledged,
             })
             .unwrap_or_else(|_| panic!("peer closed"));
@@ -520,6 +532,7 @@ async fn handle_socket(
                 match outcome {
                     MockOutcome::Frames {
                         frames,
+                        hold_open,
                         acknowledged,
                     } => {
                         for frame in frames {
@@ -530,6 +543,10 @@ async fn handle_socket(
                             }
                         }
                         let _ = acknowledged.send(());
+                        if let Some(hold_open) = hold_open {
+                            let _ = hold_open.await;
+                            return;
+                        }
                     }
 
                     MockOutcome::Completion {
@@ -1220,6 +1237,80 @@ fn pending_pair(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn background_fork_does_not_take_main_or_agent_continuation() {
+    let _environment_lock = env_lock().await;
+    let mut harness = TestHarness::start().await;
+    let session = unique("background-fork");
+    let main = IdentityHeaders::main(&session);
+    let child = IdentityHeaders::agent(&session, "fork:side_question", None);
+    let m1 = "main question";
+    let first = harness
+        .round_trip(
+            messages_body(false, vec![message("user", m1)]),
+            main.clone(),
+            m1,
+            "main-parent",
+            "main answer",
+        )
+        .await;
+    let a1 = "actual agent question";
+    let agent = harness
+        .round_trip(
+            messages_body(false, vec![message("user", a1)]),
+            child.clone(),
+            a1,
+            "agent-parent",
+            "agent answer",
+        )
+        .await;
+    let fork = "<system-reminder>\nThis is a one-off response - there will be no follow-up turns\n</system-reminder>\nSide question?";
+    let prefix = vec![message("user", m1), message("assistant", "main answer")];
+    let mut fork_messages = prefix.clone();
+    fork_messages.push(message("user", fork));
+    fork_messages.push(message("system", "Today's date is 2026-12-30."));
+    let fork_task = harness.start_request(messages_body(false, fork_messages), main.clone());
+    let fork_pending = harness.upstream.next_any_request(Some(&session)).await;
+    assert!(fork_pending.captured.previous_response_id().is_none());
+    assert_ne!(fork_pending.captured.socket_ordinal, first.socket_ordinal);
+    assert_ne!(fork_pending.captured.socket_ordinal, agent.socket_ordinal);
+
+    let m2 = "continue ordinary work";
+    let mut main_messages = prefix;
+    main_messages.push(message("user", m2));
+    let next = harness
+        .round_trip(
+            messages_body(false, main_messages),
+            main,
+            m2,
+            "main-next",
+            "done",
+        )
+        .await;
+    assert_delta_input(&next, "main-parent", first.socket_ordinal, m2);
+    resolve_request(fork_pending, fork_task, "fork-parent", "side answer", false).await;
+
+    let a2 = "continue agent work";
+    let next_agent = harness
+        .round_trip(
+            messages_body(
+                false,
+                vec![
+                    message("user", a1),
+                    message("assistant", "agent answer"),
+                    message("user", a2),
+                ],
+            ),
+            child,
+            a2,
+            "agent-next",
+            "done",
+        )
+        .await;
+    assert_delta_input(&next_agent, "agent-parent", agent.socket_ordinal, a2);
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn main_child_and_nested_child_interleave_independent_continuations() {
     let _environment_lock = env_lock().await;
     let mut harness = TestHarness::start().await;
@@ -1864,6 +1955,191 @@ async fn missing_and_dead_origin_retry_full_context_once_and_republish_for_both_
     }
 
     harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_disconnect_after_full_context_recovery_gets_a_transport_retry() {
+    let _environment_lock = env_lock().await;
+    let mut harness = TestHarness::start().await;
+    let headers = IdentityHeaders::main(&unique("recovery-close"));
+    let first = harness
+        .round_trip(
+            messages_body(true, vec![message("user", "first")]),
+            headers.clone(),
+            "first",
+            "response-one",
+            "first reply",
+        )
+        .await;
+    let history = vec![
+        message("user", "first"),
+        message("assistant", "first reply"),
+        message("user", "second"),
+    ];
+    let mut request = harness.start_request(messages_body(true, history.clone()), headers.clone());
+    let delta = harness.pending("second", &headers).await;
+    assert_delta_input(
+        &delta.captured,
+        "response-one",
+        first.socket_ordinal,
+        "second",
+    );
+    delta
+        .respond_frames(vec![Message::Text(
+            json!({"type":"error","error":{
+                "code":"previous_response_not_found","message":"Previous response not found"
+            }})
+            .to_string(),
+        )])
+        .await;
+    let full = harness.pending("second", &headers).await;
+    assert_full_input(
+        &full.captured,
+        &[
+            ("user", "first"),
+            ("assistant", "first reply"),
+            ("user", "second"),
+        ],
+    );
+    let failed_socket = full
+        .respond_frames(vec![Message::Close(None)])
+        .await
+        .socket_ordinal;
+    let replacement = tokio::select! {
+        result = &mut request => panic!("full-context transport loss ended the request: {}", result.unwrap().body),
+        pending = harness.pending("second", &headers) => pending,
+    };
+    assert_ne!(replacement.captured.socket_ordinal, failed_socket);
+    assert_full_input(
+        &replacement.captured,
+        &[
+            ("user", "first"),
+            ("assistant", "first reply"),
+            ("user", "second"),
+        ],
+    );
+    let recovered = resolve_request(replacement, request, "response-two", "recovered", false).await;
+    let mut next_history = history;
+    next_history.extend([message("assistant", "recovered"), message("user", "third")]);
+    let next = harness
+        .round_trip(
+            messages_body(true, next_history),
+            headers,
+            "third",
+            "response-three",
+            "third reply",
+        )
+        .await;
+    assert_delta_input(&next, "response-two", recovered.socket_ordinal, "third");
+    harness.shutdown().await;
+}
+
+async fn assert_live_append_recovery_metadata(replacement_id: Option<&str>) {
+    let _environment_lock = env_lock().await;
+    let mut harness = TestHarness::start().await;
+    let headers = IdentityHeaders::main(&unique("recovery-metadata"));
+    let first = harness
+        .round_trip(
+            messages_body(true, vec![message("user", "first")]),
+            headers.clone(),
+            "first",
+            "response-one",
+            "first reply",
+        )
+        .await;
+    let mut history = vec![
+        message("user", "first"),
+        message("assistant", "first reply"),
+        message("user", "second"),
+    ];
+    let request = harness.start_request(messages_body(true, history.clone()), headers.clone());
+    let failed = harness.pending("second", &headers).await;
+    assert_delta_input(
+        &failed.captured,
+        "response-one",
+        first.socket_ordinal,
+        "second",
+    );
+    let frame = |value: Value| Message::Text(value.to_string());
+    failed
+        .respond_frames(vec![
+            frame(json!({"type":"response.created","response":{"id":"failed-attempt"}})),
+            frame(json!({"type":"codex.rate_limits","rate_limits":{"allowed":true,"primary":{"used_percent":23}}})),
+            Message::Close(None),
+        ])
+        .await;
+
+    let replacement = harness.pending("second", &headers).await;
+    assert_ne!(replacement.captured.socket_ordinal, first.socket_ordinal);
+    assert_full_input(
+        &replacement.captured,
+        &[
+            ("user", "first"),
+            ("assistant", "first reply"),
+            ("user", "second"),
+        ],
+    );
+    let mut envelope = json!({"status":"in_progress"});
+    if let Some(id) = replacement_id {
+        envelope["id"] = json!(id);
+    }
+    let replacement = replacement.respond_frames(vec![
+        frame(json!({"type":"response.created","response":envelope})),
+        frame(json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"recovered-item"}})),
+        frame(json!({"type":"response.output_text.delta","output_index":0,"delta":"recovered"})),
+        frame(json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"recovered-item"}})),
+        frame(json!({"type":"response.completed","response":{"status":"completed"}})),
+    ]).await;
+    let response = tokio::time::timeout(REQUEST_TIMEOUT, request)
+        .await
+        .unwrap()
+        .unwrap();
+    response.assert_success("recovered");
+    assert!(
+        response.body.contains("event: ping"),
+        "successful response keeps its control ping"
+    );
+
+    history.extend([message("assistant", "recovered"), message("user", "third")]);
+    let next = harness
+        .round_trip(
+            messages_body(true, history),
+            headers,
+            "third",
+            "response-three",
+            "third reply",
+        )
+        .await;
+    if let Some(id) = replacement_id {
+        assert_delta_input(&next, id, replacement.socket_ordinal, "third");
+    } else {
+        assert_full_input(
+            &next,
+            &[
+                ("user", "first"),
+                ("assistant", "first reply"),
+                ("user", "second"),
+                ("assistant", "recovered"),
+                ("user", "third"),
+            ],
+        );
+    }
+    assert!(
+        !response.body.contains("codex_rate_limits"),
+        "the replacement terminal must not report quota from the disconnected attempt: {}",
+        response.body
+    );
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_append_recovery_keeps_replacement_id_without_failed_quota() {
+    assert_live_append_recovery_metadata(Some("replacement-attempt")).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_append_recovery_without_replacement_id_does_not_publish_failed_id() {
+    assert_live_append_recovery_metadata(None).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2565,6 +2841,218 @@ async fn eof_after_tool_item_without_response_terminal_is_error() {
     harness.shutdown().await;
 }
 
+const BUFFERED_SNAPSHOT_ITEM: &str = "fixture-message";
+
+fn buffered_snapshot_message_start() -> Value {
+    json!({"type":"response.output_item.added","output_index":0,
+        "item":{"type":"message","id":BUFFERED_SNAPSHOT_ITEM}})
+}
+
+async fn assert_buffered_ws_snapshot_disconnect(
+    case: &str,
+    added: Value,
+    snapshot: Value,
+    send_close: bool,
+) {
+    let _environment_lock = env_lock().await;
+    let mut harness = TestHarness::start().await;
+    let session = unique(case);
+    let identity = IdentityHeaders::main(&session);
+    let marker = "buffered fixture input";
+    let first_input = message("user", marker);
+    let mut request = harness.start_request(
+        messages_body(false, vec![first_input.clone()]),
+        identity.clone(),
+    );
+    let events = [
+        json!({"type":"response.created","response":{"id":"resp_without_terminal"}}),
+        added,
+        snapshot,
+    ];
+    let sse: String = events
+        .iter()
+        .map(|event| format!("data: {event}\n\n"))
+        .collect();
+    let error = claude_code_proxy::providers::codex::translate::reducer::reduce_upstream_bytes(
+        sse.as_bytes(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.message,
+        "upstream stream ended before terminal Codex response event"
+    );
+    assert!(error.diagnostics.unwrap().semantic_committed);
+
+    let mut frames = events
+        .map(|event| Message::Text(event.to_string()))
+        .to_vec();
+    let pending = harness.pending(marker, &identity).await;
+    let first = if send_close {
+        frames.push(Message::Close(None));
+        pending.respond_frames(frames).await
+    } else {
+        let (release, hold_open) = oneshot::channel();
+        let first = pending
+            .respond_frames_with_hold(frames, Some(hold_open))
+            .await;
+        // Release the peer to drop the TCP stream without a Close frame.
+        release.send(()).unwrap();
+        first
+    };
+    let response = tokio::select! {
+        pending = harness.upstream.requests.recv() => {
+            let pending = pending.expect("peer alive");
+            panic!("{case}: extra response.create after accepted output: {}", pending.captured.body);
+        }
+        response = &mut request => response.unwrap(),
+    };
+    assert_eq!(harness.upstream.snapshot().len(), 1, "{case}");
+    assert_eq!(
+        response.status,
+        StatusCode::BAD_GATEWAY,
+        "{}",
+        response.body
+    );
+    let value: Value = serde_json::from_str(&response.body).unwrap();
+    let error_message = value["error"]["message"].as_str().unwrap();
+    if send_close {
+        assert_eq!(
+            error_message,
+            "WebSocket connection closed before terminal Codex response event"
+        );
+    } else {
+        assert!(
+            error_message.contains("Connection reset without closing handshake"),
+            "{error_message}"
+        );
+    }
+    #[allow(deprecated)] // This fixture deliberately uses a main-session owner.
+    let recorded =
+        claude_code_proxy::providers::codex::continuation::has_continuation_for_tests(&session);
+    assert!(
+        !recorded,
+        "an interrupted turn cannot record a continuation"
+    );
+
+    let next_marker = "buffered turn after disconnect";
+    let next = harness
+        .round_trip(
+            messages_body(false, vec![first_input, message("user", next_marker)]),
+            identity,
+            next_marker,
+            "resp_after_buffered_disconnect",
+            "next answer",
+        )
+        .await;
+    assert_full_input(&next, &[("user", marker), ("user", next_marker)]);
+    assert_ne!(first.socket_ordinal, next.socket_ordinal);
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn buffered_ws_registered_text_snapshot_stops_retry_after_eof() {
+    assert_buffered_ws_snapshot_disconnect(
+        "registered-text",
+        buffered_snapshot_message_start(),
+        json!({"type":"response.output_text.done","item_id":BUFFERED_SNAPSHOT_ITEM,"text":"snapshot answer"}),
+        false,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn buffered_ws_registered_refusal_snapshot_stops_retry_after_close() {
+    assert_buffered_ws_snapshot_disconnect(
+        "registered-refusal",
+        buffered_snapshot_message_start(),
+        json!({"type":"response.refusal.done","item_id":BUFFERED_SNAPSHOT_ITEM,"refusal":"ordinary refusal"}),
+        true,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn buffered_ws_signature_only_reasoning_stops_retry_after_close() {
+    assert_buffered_ws_snapshot_disconnect(
+        "registered-reasoning",
+        json!({"type":"response.output_item.added","output_index":0,
+            "item":{"type":"reasoning","id":"fixture-reasoning"}}),
+        json!({"type":"response.output_item.done","item_id":"fixture-reasoning",
+            "item":{"type":"reasoning","summary":[],"encrypted_content":"opaque-fixture"}}),
+        true,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn buffered_ws_unusable_snapshots_preserve_precommit_full_context_retry() {
+    let _environment_lock = env_lock().await;
+    let mut harness = TestHarness::start().await;
+    let identity = IdentityHeaders::main(&unique("unusable-snapshots"));
+    let mut history = vec![message("user", "first turn")];
+    let origin = harness
+        .round_trip(
+            messages_body(false, history.clone()),
+            identity.clone(),
+            "first turn",
+            "resp_first",
+            "first answer",
+        )
+        .await;
+    let marker = "recover in full context";
+    history.extend([
+        message("assistant", "first answer"),
+        message("user", marker),
+    ]);
+    let mut request = harness.start_request(messages_body(false, history), identity.clone());
+    let pending = harness.pending(marker, &identity).await;
+    assert_delta_input(
+        &pending.captured,
+        "resp_first",
+        origin.socket_ordinal,
+        marker,
+    );
+    let mut frames = [
+        buffered_snapshot_message_start(),
+        json!({"type":"response.output_text.done","item_id":"unregistered","text":"unusable snapshot"}),
+        json!({"type":"response.output_text.done","item_id":BUFFERED_SNAPSHOT_ITEM,"text":""}),
+        json!({"type":"response.content_part.added","item_id":BUFFERED_SNAPSHOT_ITEM,"part":{"type":"output_text","text":""}}),
+        json!({"type":"response.content_part.done","item_id":BUFFERED_SNAPSHOT_ITEM,"part":{"type":"output_text","text":""}}),
+        json!({"type":"response.output_text.done","output_index":0,"item_id":BUFFERED_SNAPSHOT_ITEM,"text":"too late for closed part"}),
+    ]
+    .map(|event| Message::Text(event.to_string()))
+    .to_vec();
+    frames.push(Message::Close(None));
+    let first = pending.respond_frames(frames).await;
+    let replacement = tokio::select! {
+        pending = harness.pending(marker, &identity) => pending,
+        response = &mut request => panic!("precommit retry was suppressed: {}", response.unwrap().body),
+    };
+    assert_ne!(first.socket_ordinal, replacement.captured.socket_ordinal);
+    assert_full_input(
+        &replacement.captured,
+        &[
+            ("user", "first turn"),
+            ("assistant", "first answer"),
+            ("user", marker),
+        ],
+    );
+    resolve_request(
+        replacement,
+        request,
+        "resp_recovered",
+        "recovered answer",
+        false,
+    )
+    .await;
+    assert_eq!(
+        harness.upstream.snapshot().len(),
+        3,
+        "initial turn, append, and one retry"
+    );
+    harness.shutdown().await;
+}
+
 async fn assert_buffered_error_contract(
     event: Value,
     want_status: u16,
@@ -2603,23 +3091,33 @@ async fn assert_buffered_error_contract(
     harness.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn automatic_and_focused_compact_get_long_idle_budget_even_before_system_date() {
-    let _environment_lock = env_lock().await;
-    let state = TempDir::new().unwrap();
-    let _state = EnvGuard::set("XDG_STATE_HOME", state.path());
-    let _effort = EnvGuard::unset("CCP_COMPACT_EFFORT");
+    use claude_code_proxy::Registry;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    if isolated_codex::rerun_without_credentials(
+        "automatic_and_focused_compact_get_long_idle_budget_even_before_system_date",
+    ) {
+        return;
+    }
     let mut harness = TestHarness::start().await;
-    let identity = IdentityHeaders::main(&unique("compact-date"));
+    let router = server::app(Arc::new(Registry::default()));
     let prompt = concat!(
         "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n",
         "Your task is to create a detailed summary of the conversation so far."
     );
-    for (text, effort) in [
-        (prompt.to_owned(), "low"),
-        (format!("{prompt}\nFocus on pending work."), "low"),
-        ("Continue normally.".to_owned(), "xhigh"),
+    for (text, effort, budget_ms) in [
+        (prompt.to_owned(), "low", 1_200_000),
+        (
+            format!("{prompt}\nFocus on pending work."),
+            "low",
+            1_200_000,
+        ),
+        ("Continue normally.".to_owned(), "xhigh", 420_000),
     ] {
+        let session = unique("compact-date");
         let mut body = messages_body(
             true,
             vec![
@@ -2629,9 +3127,40 @@ async fn automatic_and_focused_compact_get_long_idle_budget_even_before_system_d
             ],
         );
         body["output_config"] = json!({"effort":"xhigh"});
-        let sent = harness
-            .round_trip_any(body, identity.clone(), &unique("reply"), "done")
-            .await;
+        let request = http::Request::post("/v1/messages")
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .header(SESSION_HEADER, &session)
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let (_release, hold_open) = oneshot::channel();
+        let (response, sent) = tokio::time::timeout(REQUEST_TIMEOUT, async {
+            tokio::join!(router.clone().oneshot(request), async {
+                // Keep the socket open but silent, even on transport pings.
+                harness
+                    .upstream
+                    .next_any_request(Some(&session))
+                    .await
+                    .respond_frames_with_hold(
+                        vec![
+                            Message::Text(json!({"type":"response.created"}).to_string()),
+                            Message::Text(
+                                json!({"type":"response.output_item.added","output_index":0,
+                        "item":{"type":"message","id":"msg_idle"}})
+                                .to_string(),
+                            ),
+                            Message::Text(
+                                json!({"type":"response.output_text.delta","output_index":0,
+                        "delta":"idle fixture started"})
+                                .to_string(),
+                            ),
+                        ],
+                        Some(hold_open),
+                    )
+                    .await
+            })
+        })
+        .await
+        .expect("request did not reach the loopback WebSocket");
         assert_eq!(sent.body["reasoning"]["effort"], effort);
         assert!(
             sent.body["input"]
@@ -2640,18 +3169,49 @@ async fn automatic_and_focused_compact_get_long_idle_budget_even_before_system_d
                 .iter()
                 .any(|item| item["content"][0]["text"] == text)
         );
+        let response = response.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+        tokio::time::timeout(REQUEST_TIMEOUT, async {
+            loop {
+                let frame = body
+                    .frame()
+                    .await
+                    .expect("stream ended before text")
+                    .unwrap();
+                if frame.data_ref().is_some_and(|bytes| {
+                    String::from_utf8_lossy(bytes).contains("idle fixture started")
+                }) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("no text before the idle interval");
+
+        // The real socket has delivered text; only timers are left to drive the
+        // idle failure. Keep the downstream body in-process during virtual time.
+        tokio::time::pause();
+        let start = tokio::time::Instant::now();
+        let budget = Duration::from_millis(budget_ms);
+        let rest = tokio::time::timeout(budget + REQUEST_TIMEOUT, body.collect()).await;
+        let elapsed = start.elapsed();
+        tokio::time::resume();
+        let rest = rest
+            .expect("stream did not time out at its idle budget")
+            .unwrap()
+            .to_bytes();
+        let rest = String::from_utf8_lossy(&rest);
+        assert!(
+            elapsed >= budget - REQUEST_TIMEOUT,
+            "timed out early: {elapsed:?}"
+        );
+        assert!(rest.contains("event: error"), "{rest}");
+        assert!(
+            rest.contains(&format!("WebSocket idle timeout after {budget_ms}ms")),
+            "{rest}"
+        );
     }
-    assert!(claude_code_proxy::logging::flush_diagnostics(
-        Duration::from_secs(2)
-    ));
-    let log = std::fs::read_to_string(claude_code_proxy::logging::log_file()).unwrap();
-    let budgets: Vec<_> = log
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .filter(|row| row["msg"] == "websocket_request_sent")
-        .map(|row| row["fields"]["idleTimeoutMs"].as_u64().unwrap())
-        .collect();
-    assert_eq!(budgets, [1_200_000, 1_200_000, 420_000]);
     harness.shutdown().await;
 }
 

@@ -4,7 +4,8 @@ use claude_code_proxy::{
     config, logging,
     monitor::MonitorHandle,
     paths,
-    registry::{ANTHROPIC_STYLE_ALIASES, Registry},
+    providers::codex::{CodexCli, client::validate_proxy_environment},
+    registry::listed_models,
     server::{self, ServerConfig},
     tui::{self, MonitorExit, MonitorUiConfig},
 };
@@ -16,7 +17,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[command(
     name = "claude-code-proxy",
     version = VERSION,
-    about = "Anthropic-compatible proxy for Claude Code provider backends",
+    about = "Anthropic-compatible proxy for Claude Code backed by Codex",
     disable_version_flag = true
 )]
 struct Cli {
@@ -48,33 +49,19 @@ enum Commands {
     Demo,
     /// List supported provider models
     Models {
+        /// Compatibility flag: Codex models are always listed in full.
         #[arg(long)]
         full: bool,
     },
     /// Manage Codex authentication
     Codex {
         #[command(subcommand)]
-        command: ProviderGroup,
-    },
-    /// Manage Kimi authentication
-    Kimi {
-        #[command(subcommand)]
-        command: ProviderGroup,
-    },
-    /// Manage Cursor authentication
-    Cursor {
-        #[command(subcommand)]
-        command: ProviderGroup,
-    },
-    /// Manage Grok authentication
-    Grok {
-        #[command(subcommand)]
-        command: ProviderGroup,
+        command: CodexCommand,
     },
 }
 
 #[derive(Debug, Subcommand)]
-enum ProviderGroup {
+enum CodexCommand {
     Auth {
         #[command(subcommand)]
         command: claude_code_proxy::provider::AuthCommand,
@@ -89,12 +76,15 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let _diagnostics = logging::start_diagnostics();
-
     let commands = cli.command.unwrap_or(Commands::Serve {
         port: None,
         no_monitor: false,
     });
+    if matches!(&commands, Commands::Serve { .. }) {
+        paths::validate_config_dir()?;
+    }
+
+    let _diagnostics = logging::start_diagnostics();
 
     match commands {
         Commands::Version => {
@@ -113,13 +103,12 @@ fn main() -> Result<()> {
             }
             let bind_address = config::bind_address();
             let effective_port = port.unwrap_or_else(config::port);
-            let registry = Registry::with_default_alias();
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;
             match select_serve_mode(std::io::stdout().is_terminal(), no_monitor) {
                 ServeMode::Plain => {
-                    print_server_banner(&bind_address, effective_port, &registry);
+                    print_server_banner(&bind_address, effective_port);
                     runtime
                         .block_on(run_service(ServerConfig {
                             bind_address,
@@ -153,7 +142,6 @@ fn main() -> Result<()> {
                         MonitorUiConfig {
                             listen_url: monitor_listen_url,
                             port: effective_port,
-                            registry: &registry,
                             shutdown: Some(shutdown_tx),
                             shutdown_complete: Some(shutdown_complete_rx),
                         },
@@ -169,10 +157,7 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Commands::Demo => {
-            let registry = Registry::with_default_alias();
-            tui::run_mock_monitor(config::port(), &registry)
-        }
+        Commands::Demo => tui::run_mock_monitor(config::port()),
         Commands::Monitor { url } => {
             let url = url.unwrap_or_else(|| {
                 format!("http://127.0.0.1:{}", config::port())
@@ -193,14 +178,11 @@ fn main() -> Result<()> {
             tui::run_attached_monitor(|| monitor.snapshot(), url.to_string())?;
             Ok(())
         }
-        Commands::Models { full } => {
-            print_models(&Registry::with_default_alias(), full);
+        Commands::Models { full: _ } => {
+            print_models();
             Ok(())
         }
-        Commands::Codex { command } => run_provider_cli("codex", command),
-        Commands::Kimi { command } => run_provider_cli("kimi", command),
-        Commands::Cursor { command } => run_provider_cli("cursor", command),
-        Commands::Grok { command } => run_provider_cli("grok", command),
+        Commands::Codex { command } => run_codex_cli(command),
     }
 }
 
@@ -297,23 +279,19 @@ fn select_serve_mode(stdout_is_tty: bool, no_monitor: bool) -> ServeMode {
     }
 }
 
-fn run_provider_cli(name: &str, command: ProviderGroup) -> Result<()> {
-    let registry = Registry::with_default_alias();
-    let provider = registry
-        .provider(name)
-        .ok_or_else(|| anyhow::anyhow!("unknown provider: {name}"))?;
-    let handlers = provider.cli();
+fn run_codex_cli(command: CodexCommand) -> Result<()> {
+    let handlers = CodexCli;
     match command {
-        ProviderGroup::Auth { command } => match command {
+        CodexCommand::Auth { command } => match command {
             claude_code_proxy::provider::AuthCommand::Login => {
-                if let Err(err) = handlers.login() {
+                if let Err(err) = run_network_auth(|| handlers.login()) {
                     eprintln!("{err}");
                     std::process::exit(2);
                 }
                 Ok(())
             }
             claude_code_proxy::provider::AuthCommand::Device => {
-                if let Err(err) = handlers.device() {
+                if let Err(err) = run_network_auth(|| handlers.device()) {
                     eprintln!("{err}");
                     std::process::exit(2);
                 }
@@ -337,41 +315,13 @@ fn run_provider_cli(name: &str, command: ProviderGroup) -> Result<()> {
     }
 }
 
-fn print_models(registry: &Registry, full: bool) {
-    let grouped = registry.grouped_models();
-    for provider in ["codex", "kimi", "grok", "opencode", "cursor"] {
-        let Some(models) = grouped.get(provider) else {
-            continue;
-        };
-        if full || provider != "cursor" {
-            println!("{provider}: {}", models.join(", "));
-        } else {
-            println!("{provider}: {}", compact_cursor_list(models));
-        }
-    }
+fn run_network_auth(action: impl FnOnce() -> Result<()>) -> Result<()> {
+    validate_proxy_environment()?;
+    action()
 }
 
-fn compact_cursor_list(models: &[String]) -> String {
-    let mut legacy = Vec::new();
-    let mut dynamic = Vec::new();
-    for model in models {
-        if !model.contains(':') {
-            legacy.push(model.clone());
-        } else {
-            dynamic.push(model.clone());
-        }
-    }
-    let mut out = String::new();
-    if !legacy.is_empty() {
-        out.push_str(&legacy.join(", "));
-        out.push_str("; ");
-    }
-    out.push_str(&format!("{} cursor model aliases", dynamic.len()));
-    if !dynamic.is_empty() {
-        out.push_str(", example: cursor:gpt-5.5");
-    }
-    out.push_str(" run `claude-code-proxy models --full` for all aliases");
-    out
+fn print_models() {
+    println!("codex: {}", listed_models().join(", "));
 }
 
 fn listen_url(bind_address: &str, port: u16) -> String {
@@ -381,14 +331,14 @@ fn listen_url(bind_address: &str, port: u16) -> String {
     }
 }
 
-fn print_server_banner(bind_address: &str, port: u16, registry: &Registry) {
+fn print_server_banner(bind_address: &str, port: u16) {
     println!("Proxy listening on {}", listen_url(bind_address, port));
     println!("Logs: {}", paths::log_file().display());
     let cfg = paths::config_dir();
     if cfg.exists() {
         println!("Config: {}", cfg.display());
     }
-    print_models(registry, false);
+    print_models();
     println!();
     println!("Configure Claude Code (pick a model from above):");
     println!("  export ANTHROPIC_BASE_URL=\"http://localhost:{port}\"");
@@ -396,11 +346,6 @@ fn print_server_banner(bind_address: &str, port: u16, registry: &Registry) {
     println!("  export ANTHROPIC_MODEL=\"gpt-6-sol\"");
     println!("  export ANTHROPIC_SMALL_FAST_MODEL=\"gpt-6-luna\"");
     println!("  export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1");
-}
-
-#[allow(dead_code)]
-fn alias_names() -> usize {
-    ANTHROPIC_STYLE_ALIASES.len()
 }
 
 #[cfg(test)]
@@ -438,6 +383,73 @@ mod tests {
         let mut signals = ServiceShutdownSignals::new().unwrap();
         let receive = signals.recv();
         assert_io_future(&receive);
+    }
+
+    #[test]
+    fn network_auth_preflights_proxy_environment() {
+        const CHILD_CASE: &str = "CCP_TEST_AUTH_EXPECTED_BAD_PROXY";
+        let marker = "fixture.proxy.invalid";
+        if let Ok(expected_bad_var) = std::env::var(CHILD_CASE) {
+            let calls = std::cell::Cell::new(0);
+            let result = run_network_auth(|| {
+                calls.set(calls.get() + 1);
+                Ok(())
+            });
+            if expected_bad_var.is_empty() {
+                result.unwrap();
+                assert_eq!(calls.get(), 1);
+            } else {
+                assert_eq!(
+                    calls.get(),
+                    0,
+                    "auth action must not run with an invalid proxy"
+                );
+                let error = result.unwrap_err().to_string();
+                assert_eq!(error, format!("invalid {expected_bad_var} proxy URL"));
+                assert!(!error.contains(marker));
+            }
+            return;
+        }
+
+        let invalid = format!("ftp://{marker}:21");
+        let valid = "127.0.0.1:8080";
+        let cases: &[(&str, &[(&str, &str)])] = &[
+            ("HTTP_PROXY", &[("HTTP_PROXY", &invalid)]),
+            ("HTTPS_PROXY", &[("https_proxy", &invalid)]),
+            ("ALL_PROXY", &[("ALL_PROXY", &invalid), ("NO_PROXY", "*")]),
+            ("", &[("HTTPS_PROXY", valid)]),
+            #[cfg(not(windows))]
+            ("", &[("HTTPS_PROXY", valid), ("https_proxy", &invalid)]),
+            #[cfg(not(windows))]
+            ("", &[("HTTP_PROXY", " "), ("http_proxy", &invalid)]),
+            ("", &[("REQUEST_METHOD", "GET"), ("ALL_PROXY", &invalid)]),
+        ];
+        let temp = tempfile::tempdir().unwrap();
+        for (expected_bad_var, vars) in cases {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::network_auth_preflights_proxy_environment",
+                ])
+                .env_clear()
+                .envs([
+                    ("HOME", temp.path()),
+                    ("USERPROFILE", temp.path()),
+                    ("XDG_CONFIG_HOME", temp.path()),
+                    ("XDG_STATE_HOME", temp.path()),
+                    ("CCP_CONFIG_DIR", temp.path()),
+                ])
+                .env(CHILD_CASE, expected_bad_var)
+                .envs(vars.iter().copied())
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "expected invalid variable {expected_bad_var:?}: {}{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr),
+            );
+        }
     }
 
     #[test]

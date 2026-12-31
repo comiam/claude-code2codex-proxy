@@ -11,6 +11,7 @@ use super::pkce::{
 
 const BROWSER_LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 const CALLBACK_READ_TIMEOUT: Duration = Duration::from_secs(5);
+type CodeExchange = fn(&str, &str, &PkceCodes, &str) -> anyhow::Result<TokenResponse>;
 
 // ---------------------------------------------------------------------------
 // Config
@@ -108,6 +109,24 @@ pub fn run_browser_login_with_config(
 
     println!("Open this URL in your browser to authorize:\n\n  {auth_url}\n");
 
+    wait_for_callback(
+        &listener,
+        config,
+        &redirect_uri,
+        &pkce,
+        &state,
+        exchange_code_for_tokens,
+    )
+}
+
+fn wait_for_callback(
+    listener: &TcpListener,
+    config: &BrowserLoginConfig,
+    redirect_uri: &str,
+    pkce: &PkceCodes,
+    state: &str,
+    exchange: CodeExchange,
+) -> Result<TokenResponse, anyhow::Error> {
     let deadline = std::time::Instant::now() + config.timeout;
 
     loop {
@@ -125,10 +144,11 @@ pub fn run_browser_login_with_config(
                 match handle_callback_with_timeout(
                     &mut stream,
                     &config.issuer,
-                    &redirect_uri,
-                    &pkce,
-                    &state,
+                    redirect_uri,
+                    pkce,
+                    state,
                     read_timeout,
+                    exchange,
                 ) {
                     // Ignore unrelated or malformed requests and keep waiting for
                     // the actual OAuth callback.
@@ -148,6 +168,17 @@ pub fn run_browser_login_with_config(
 }
 
 #[cfg(test)]
+fn exchange_from_local_fixture(
+    issuer: &str,
+    code: &str,
+    pkce: &PkceCodes,
+    redirect_uri: &str,
+) -> anyhow::Result<TokenResponse> {
+    let client = reqwest::blocking::Client::builder().no_proxy().build()?;
+    super::pkce::exchange_code_with_client(&client, issuer, code, pkce, redirect_uri)
+}
+
+#[cfg(test)]
 fn handle_callback(
     stream: &mut TcpStream,
     issuer: &str,
@@ -162,6 +193,7 @@ fn handle_callback(
         pkce,
         state,
         CALLBACK_READ_TIMEOUT,
+        exchange_from_local_fixture,
     )
 }
 
@@ -172,6 +204,7 @@ fn handle_callback_with_timeout(
     pkce: &PkceCodes,
     state: &str,
     read_timeout: Duration,
+    exchange: CodeExchange,
 ) -> Result<Option<TokenResponse>, anyhow::Error> {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(read_timeout));
@@ -191,37 +224,42 @@ fn handle_callback_with_timeout(
 
     let params = parse_query(&query);
 
-    if let Some(error) = params.get("error") {
-        write_response(stream, 400, "text/plain", &format!("Auth failed: {error}"));
-        anyhow::bail!("{error}");
+    if params.get("state").map(String::as_str) != Some(state) {
+        write_response(stream, 400, "text/plain", "Auth failed: Invalid callback");
+        return Ok(None);
     }
 
-    let code = match params.get("code") {
-        Some(c) => c.clone(),
-        None => {
+    if let Some(error) = params.get("error") {
+        if error.is_empty() {
             write_response(stream, 400, "text/plain", "Auth failed: Invalid callback");
-            anyhow::bail!("Invalid callback");
+            return Ok(None);
         }
+        write_response(stream, 400, "text/plain", "Authorization declined");
+        anyhow::bail!("OAuth authorization declined");
+    }
+
+    let Some(code) = params.get("code").filter(|code| !code.is_empty()) else {
+        write_response(stream, 400, "text/plain", "Auth failed: Invalid callback");
+        return Ok(None);
     };
 
-    let received_state = params.get("state").cloned().unwrap_or_default();
-    if received_state != state {
-        write_response(stream, 400, "text/plain", "Auth failed: Invalid callback");
-        anyhow::bail!("Invalid callback: state mismatch");
-    }
-
-    match exchange_code_for_tokens(issuer, &code, pkce, redirect_uri) {
+    match exchange(issuer, code, pkce, redirect_uri) {
         Ok(tokens) => {
             write_response(
                 stream,
                 200,
                 "text/html",
-                "<html><body><h1>Authorization Successful</h1><p>You can close this window.</p></body></html>",
+                "<html><body><h1>Authorization response received</h1><p>Check the terminal to see whether credentials were saved.</p></body></html>",
             );
             Ok(Some(tokens))
         }
         Err(e) => {
-            write_response(stream, 500, "text/plain", &e.to_string());
+            write_response(
+                stream,
+                500,
+                "text/plain",
+                "Token exchange failed. Check the terminal.",
+            );
             Err(e)
         }
     }
@@ -236,7 +274,6 @@ mod tests {
     use super::*;
     use crate::providers::codex::auth::test_http;
     use std::io::{Read, Write};
-    use std::sync::Arc;
 
     /// A minimal TCP-based mock auth server for browser login tests.
     struct MockBrowserLoginAuthServer {
@@ -319,6 +356,7 @@ mod tests {
                 },
                 "test_state",
                 Duration::from_millis(100),
+                exchange_from_local_fixture,
             )
         });
 
@@ -353,7 +391,7 @@ mod tests {
                         &pkce,
                         "expected_state",
                     );
-                    assert!(result.is_err());
+                    assert!(matches!(result, Ok(None)));
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -387,7 +425,7 @@ mod tests {
                         &pkce,
                         "state",
                     );
-                    assert!(result.is_err());
+                    assert!(matches!(result, Ok(None)));
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -420,7 +458,10 @@ mod tests {
                         &pkce,
                         "state",
                     );
-                    assert!(result.is_err());
+                    assert_eq!(
+                        result.err().unwrap().to_string(),
+                        "OAuth authorization declined"
+                    );
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -431,62 +472,58 @@ mod tests {
         let response = test_http::send_get(addr, "/auth/callback?error=access_denied&state=state");
         handle.join().unwrap();
         assert!(response.contains("400"));
-        assert!(response.contains("access_denied"));
+        assert!(response.contains("Authorization declined"));
+        assert!(!response.contains("access_denied"));
     }
 
     #[test]
-    fn callback_success_exchanges_tokens() {
+    fn browser_login_exchanges_current_code_after_stale_tab_without_claiming_persist() {
         let auth_server = MockBrowserLoginAuthServer::new();
-        let auth_url = auth_server.url().to_string();
-        let callback_result = Arc::new(std::sync::Mutex::new(None));
-
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let addr = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
+        let config = BrowserLoginConfig {
+            issuer: auth_server.url().to_string(),
+            port: addr.port(),
+            timeout: Duration::from_secs(2),
+        };
 
-        let callback_result_thread = callback_result.clone();
         let handle = std::thread::spawn(move || {
-            let pkce = PkceCodes {
-                verifier: "test_verifier".into(),
-                challenge: "test_challenge".into(),
-            };
-            loop {
-                if let Ok((mut stream, _)) = listener.accept() {
-                    let result = handle_callback(
-                        &mut stream,
-                        &auth_url,
-                        &format!("http://localhost:{port}/auth/callback"),
-                        &pkce,
-                        "expected_state",
-                    );
-                    let stored = match result {
-                        Ok(Some(tokens)) => Ok((tokens.access_token, tokens.refresh_token)),
-                        Ok(None) => Err("callback ignored non-callback request".to_string()),
-                        Err(err) => Err(err.to_string()),
-                    };
-                    *callback_result_thread.lock().unwrap() = Some(stored);
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
+            wait_for_callback(
+                &listener,
+                &config,
+                &config.redirect_uri(),
+                &PkceCodes {
+                    verifier: "test_verifier".into(),
+                    challenge: "test_challenge".into(),
+                },
+                "current_tab",
+                exchange_from_local_fixture,
+            )
         });
 
-        let addr: std::net::SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
-        let response =
-            test_http::send_get(addr, "/auth/callback?code=test_code&state=expected_state");
-        handle.join().unwrap();
-        assert!(response.contains("200"), "unexpected response: {response}");
-        let tokens = callback_result
-            .lock()
-            .unwrap()
-            .take()
-            .expect("callback handler should store a result")
-            .unwrap();
-        assert_eq!(tokens.0, "bt_at");
-        assert_eq!(tokens.1, "bt_rt");
+        let stale = test_http::send_get(addr, "/auth/callback?error=access_denied&state=old_tab");
+        assert!(stale.starts_with("HTTP/1.1 400"));
+        assert!(stale.contains("Invalid callback"));
+        let current = test_http::send_get(addr, "/auth/callback?code=test_code&state=current_tab");
+        let tokens = handle.join().unwrap().unwrap();
+        assert_eq!(tokens.access_token, "bt_at");
+        assert_eq!(tokens.refresh_token, "bt_rt");
+        assert!(current.starts_with("HTTP/1.1 200"));
+        assert!(current.contains("Check the terminal"));
+        assert!(!current.contains("Authorization Successful"));
 
-        // auth_server dropped here, closing the mock server
-        drop(auth_server);
+        // The CLI still has to write these credentials, and that write may fail.
+        use super::super::{manager::CodexAuthManager, token_store::CodexTokenStore};
+        use crate::auth::FileAuthStore;
+        let temp = tempfile::tempdir().unwrap();
+        let auth = temp.path().join("auth.json");
+        std::fs::create_dir(temp.path().join("auth.json.lock")).unwrap();
+        let file = auth.to_string_lossy().into_owned();
+        let store = CodexTokenStore::new(FileAuthStore::new(file.clone(), file));
+        let manager = CodexAuthManager::with_test_issuer(store, auth_server.url().to_string());
+        assert!(manager.persist_initial_tokens(&tokens).is_err());
+        assert!(!auth.exists());
     }
 
     #[test]
@@ -536,14 +573,14 @@ mod tests {
         handle.join().unwrap();
         assert!(response.contains("500"), "unexpected response: {response}");
         assert!(
-            response.contains("Token exchange failed"),
+            response.contains("Token exchange failed") && !response.contains("bad exchange"),
             "unexpected response: {response}"
         );
         drop(fail_server);
     }
 
     #[test]
-    fn browser_login_ignores_non_callback_requests_until_oauth_error() {
+    fn browser_login_ignores_unrelated_and_incomplete_callbacks_until_deadline() {
         // Malformed and unrelated requests must not terminate an in-flight login.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -593,8 +630,8 @@ mod tests {
 
         let result = handle.join().unwrap();
         assert!(
-            matches!(result, Err(ref err) if err.contains("access_denied")),
-            "OAuth errors must still terminate browser login: {result:?}"
+            matches!(result, Err(ref err) if err == "OAuth timeout"),
+            "A callback without state must not terminate browser login: {result:?}"
         );
     }
 

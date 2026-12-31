@@ -21,9 +21,9 @@ CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK=1 \
 | --- | --- |
 | `ANTHROPIC_BASE_URL` | Sends Anthropic API requests to the local proxy. |
 | `ANTHROPIC_AUTH_TOKEN` | Satisfies Claude Code's client credential requirement. The proxy does not use it for upstream auth. |
-| `ANTHROPIC_MODEL` | Selects the main request model and therefore the provider. |
+| `ANTHROPIC_MODEL` | Selects the main Codex model or a recognized Claude alias. |
 | `ANTHROPIC_SMALL_FAST_MODEL` | Selects the model for title generation, token-related background work, and other small requests. Use a model the proxy routes. |
-| `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` | Reduces background traffic sent to the subscription provider. |
+| `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` | Reduces background traffic sent to Codex. |
 | `CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK=1` | Prevents Claude Code from retrying a partially completed stream as non-streaming, which can duplicate tool calls. |
 
 The proxy always makes streaming upstream requests. It can still accumulate a non-streaming Anthropic response when the client requests one.
@@ -52,7 +52,7 @@ If every Claude Code session should use the proxy, put client variables in `~/.c
 }
 ```
 
-Use process-level variables or a wrapper when you also launch Claude Code directly against Anthropic. See [Switching models and backends](switching-models-and-backends.md).
+Use process-level variables or a wrapper when you also launch Claude Code directly against Anthropic. See [Switching models and endpoints](switching-models-and-backends.md).
 
 ## Install the proxy-speed command
 
@@ -122,6 +122,6 @@ above is for Linux/WSL.
 
 ## Proxy settings are separate
 
-`CCP_*`, `PORT`, and `config.json` configure the **claude-code-proxy server process**. They control the listener, provider endpoints, transport, credentials, and diagnostics. They do not belong in Claude Code's client environment unless the same shell also starts the proxy.
+`CCP_*`, `PORT`, and `config.json` configure the **claude-code-proxy server process**. They control the listener, Codex endpoints, transport, credentials, and diagnostics. They do not belong in Claude Code's client environment unless the same shell also starts the proxy.
 
 See [Configuration](../reference/configuration.md) for the canonical server setting table.

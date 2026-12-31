@@ -1,5 +1,6 @@
 use sha2::{Digest, Sha256};
 
+use super::super::client::ProxyEnvironment;
 use super::constants::{CLIENT_ID, ORIGINATOR};
 
 // ---------------------------------------------------------------------------
@@ -76,7 +77,19 @@ pub fn exchange_code_for_tokens(
     pkce: &PkceCodes,
     redirect_uri: &str,
 ) -> Result<crate::providers::codex::auth::jwt::TokenResponse, anyhow::Error> {
-    let client = reqwest::blocking::Client::new();
+    let client = ProxyEnvironment::try_from_env()?
+        .apply_blocking(reqwest::blocking::Client::builder())
+        .build()?;
+    exchange_code_with_client(&client, issuer, code, pkce, redirect_uri)
+}
+
+pub(super) fn exchange_code_with_client(
+    client: &reqwest::blocking::Client,
+    issuer: &str,
+    code: &str,
+    pkce: &PkceCodes,
+    redirect_uri: &str,
+) -> Result<crate::providers::codex::auth::jwt::TokenResponse, anyhow::Error> {
     let form = [
         ("grant_type", "authorization_code"),
         ("code", code),

@@ -86,7 +86,6 @@ fn clear_proxy_environment() -> Vec<EnvGuard> {
 fn configure_codex(config_dir: &Path, base_url: &str) -> Vec<EnvGuard> {
     vec![
         EnvGuard::set("CCP_CONFIG_DIR", config_dir),
-        EnvGuard::set("CCP_ALIAS_PROVIDER", "codex"),
         EnvGuard::set("CCP_CODEX_TRANSPORT", "websocket"),
         EnvGuard::set("CCP_CODEX_BASE_URL", base_url),
         EnvGuard::set("CCP_CODEX_PREVIOUS_RESPONSE_ID", "0"),
@@ -115,7 +114,7 @@ async fn call_messages(session_id: &str) -> (StatusCode, String) {
 }
 
 async fn call_messages_with_stream(session_id: &str, stream: bool) -> (StatusCode, String) {
-    let response = app(Arc::new(Registry::with_default_alias()))
+    let response = app(Arc::new(Registry::default()))
         .oneshot(
             Request::builder()
                 .method(Method::POST)
@@ -389,8 +388,15 @@ async fn check_transport_policy(
     clear_codex_websocket_pool_for_tests();
 }
 
+#[derive(Clone, Copy)]
+enum FirstProxyReply {
+    Eof(&'static [u8]),
+    Reset,
+}
+
 async fn spawn_rejecting_proxy(
     response: &'static [u8],
+    mut first_reply: Option<FirstProxyReply>,
 ) -> (
     String,
     Arc<Mutex<Vec<CapturedProxyRequest>>>,
@@ -422,7 +428,14 @@ async fn spawn_rejecting_proxy(
                 target,
                 has_proxy_authorization,
             });
-            stream.write_all(response).await.unwrap();
+            match first_reply.take() {
+                Some(FirstProxyReply::Eof(prefix)) => {
+                    stream.write_all(prefix).await.unwrap();
+                    stream.shutdown().await.unwrap();
+                }
+                Some(FirstProxyReply::Reset) => stream.set_zero_linger().unwrap(),
+                None => stream.write_all(response).await.unwrap(),
+            }
         }
     });
     (
@@ -537,6 +550,7 @@ async fn codex_websocket_inherits_environment_proxy_configuration() {
     clear_codex_websocket_pool_for_tests();
     let (https_proxy_url, captured, stop, proxy_task) = spawn_rejecting_proxy(
         b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic\r\nContent-Length: 0\r\n\r\n",
+        None,
     )
     .await;
     let (status, body) = {
@@ -570,7 +584,7 @@ async fn codex_websocket_inherits_environment_proxy_configuration() {
 
     clear_codex_websocket_pool_for_tests();
     let (https_proxy_url, captured, stop, proxy_task) =
-        spawn_rejecting_proxy(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n").await;
+        spawn_rejecting_proxy(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n", None).await;
     let status = {
         let mut guards = clear_proxy_environment();
         guards.extend(configure_codex(
@@ -587,7 +601,7 @@ async fn codex_websocket_inherits_environment_proxy_configuration() {
 
     clear_codex_websocket_pool_for_tests();
     let (https_proxy_url, captured, stop, proxy_task) =
-        spawn_rejecting_proxy(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n").await;
+        spawn_rejecting_proxy(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n", None).await;
     {
         let _retry_delay = ZeroRetryDelayGuard::new();
         let mut guards = clear_proxy_environment();
@@ -607,6 +621,7 @@ async fn codex_websocket_inherits_environment_proxy_configuration() {
     let origin_url = format!("http://{}/responses", origin.local_addr().unwrap());
     let (failing_proxy_url, captured, stop, proxy_task) = spawn_rejecting_proxy(
         b"HTTP/1.1 502 Bad Gateway\r\nRetry-After: 120\r\nContent-Length: 0\r\n\r\n",
+        None,
     )
     .await;
     let (status, _) = {
@@ -644,6 +659,150 @@ async fn codex_websocket_inherits_environment_proxy_configuration() {
     );
 
     clear_codex_websocket_pool_for_tests();
+}
+
+async fn assert_connect_attempts(
+    transport: &str,
+    stream: bool,
+    first_reply: Option<FirstProxyReply>,
+    final_response: &'static [u8],
+    expected_status: StatusCode,
+    expected_attempts: usize,
+) {
+    let config_dir = TempDir::new().unwrap();
+    write_codex_auth(config_dir.path());
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let authority = origin.local_addr().unwrap();
+    let (proxy_url, captured, stop, proxy_task) =
+        spawn_rejecting_proxy(final_response, first_reply).await;
+    let mut guards = clear_proxy_environment();
+    guards.extend(configure_codex(
+        config_dir.path(),
+        &format!("https://{authority}/responses"),
+    ));
+    guards.push(EnvGuard::set("HTTPS_PROXY", proxy_url));
+    guards.push(EnvGuard::set("CCP_CODEX_TRANSPORT", transport));
+
+    let (status, body) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::select! {
+            biased;
+            _ = origin.accept() => panic!("a CONNECT failure must not bypass the proxy"),
+            response = call_messages_with_stream("proxy-connect-response", stream) => response,
+        }
+    })
+    .await
+    .expect("CONNECT scenario did not finish");
+    let _ = stop.send(());
+    proxy_task.await.unwrap();
+    let captured = captured.lock().unwrap();
+    assert_eq!(
+        captured.len(),
+        expected_attempts,
+        "transport={transport}, stream={stream}, status={status}, body={body}"
+    );
+    // The proxy never establishes a tunnel. No Upgrade or generation can have
+    // reached the origin, and the same CONNECT authority was used each time.
+    let expected_target = format!("CONNECT {authority} HTTP/1.1");
+    assert!(
+        captured.iter().all(|request| {
+            request.target == expected_target && request.has_proxy_authorization
+        })
+    );
+    assert_eq!(
+        status, expected_status,
+        "transport={transport}, stream={stream}, body={body}"
+    );
+}
+
+async fn assert_connect_interruption_retries_the_same_proxy(first_reply: FirstProxyReply) {
+    let _env_lock = ENV_LOCK.lock().await;
+    let _retry_delay = ZeroRetryDelayGuard::new();
+    for (transport, stream) in [("websocket", false), ("auto", true)] {
+        assert_connect_attempts(
+            transport,
+            stream,
+            Some(first_reply),
+            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n",
+            StatusCode::FORBIDDEN,
+            2,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn codex_wss_connect_eof_retries_the_same_proxy() {
+    for prefix in [
+        b"".as_slice(),
+        b"HTTP/1.",
+        b"HTTP/1.0\t20",
+        b"HTTP/1.1 200 Connection Estab",
+    ] {
+        assert_connect_interruption_retries_the_same_proxy(FirstProxyReply::Eof(prefix)).await;
+    }
+}
+
+#[tokio::test]
+async fn codex_wss_connect_reset_retries_the_same_proxy() {
+    assert_connect_interruption_retries_the_same_proxy(FirstProxyReply::Reset).await;
+}
+
+#[tokio::test]
+async fn codex_wss_connect_empty_eof_exhausts_retry_without_fallback() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let _retry_delay = ZeroRetryDelayGuard::new();
+    assert_connect_attempts("auto", false, None, b"", StatusCode::BAD_GATEWAY, 4).await;
+}
+
+#[tokio::test]
+async fn codex_wss_connect_malformed_status_without_lf_is_not_retried() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let _retry_delay = ZeroRetryDelayGuard::new();
+    for (transport, stream) in [("auto", false), ("websocket", true)] {
+        assert_connect_attempts(
+            transport,
+            stream,
+            Some(FirstProxyReply::Eof(b"HTTP/1.1 bad status")),
+            b"HTTP/1.1 403 Forbidden\r\n\r\n",
+            StatusCode::BAD_GATEWAY,
+            1,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn codex_wss_connect_non_transient_replies_are_not_retried() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let _retry_delay = ZeroRetryDelayGuard::new();
+    let cases: &[(&[u8], StatusCode)] = &[
+        (
+            b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n",
+            StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+        ),
+        (
+            b"HTTP/1.1 503 Service Unavailable\r\n\r\n",
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (b"HTTP/1.1 bad status\r\n\r\n", StatusCode::BAD_GATEWAY),
+        (b"HTTP/1.1 bad status\n\n", StatusCode::BAD_GATEWAY),
+        (b"HTTP/1.1 407", StatusCode::BAD_GATEWAY),
+        (b"HTTP/1.0 503 Service Unavail", StatusCode::BAD_GATEWAY),
+        (
+            b"HTTP/1.1 200 Connection Established\r\nX-Proxy: incomplet",
+            StatusCode::BAD_GATEWAY,
+        ),
+        (
+            b"HTTP/1.1 407 Proxy Authentication Required\r\n",
+            StatusCode::BAD_GATEWAY,
+        ),
+        (b"HTTP/1.1 100 Continue\r\n\r\n", StatusCode::BAD_GATEWAY),
+    ];
+    for (transport, stream) in [("auto", false), ("websocket", true)] {
+        for &(reply, status) in cases {
+            assert_connect_attempts(transport, stream, None, reply, status, 1).await;
+        }
+    }
 }
 
 #[tokio::test]

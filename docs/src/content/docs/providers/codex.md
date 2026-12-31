@@ -36,9 +36,7 @@ The proxy does not fetch models or read Codex CLI credentials.
 
 `gpt-6.1-terra` is registered with its Responses Lite lane, alongside `gpt-6.1-sol`. The current Codex catalog advertises priority (Fast) service for Terra, exposed locally as `gpt-6.1-terra-fast`; it does not advertise a Terra `-ultrafast` model variant. Explicit `/proxy-speed` tier values still follow the API-pass-through policy below.
 
-`gpt-6.2-sol` and `gpt-6.2-astra` are also built-in models using Responses Lite, even without a local Codex model cache. The [public Codex catalog](https://github.com/openai/codex/blob/main/codex-rs/models-manager/models.json) advertises priority (Fast) for both, exposed as `gpt-6.2-sol-fast` and `gpt-6.2-astra-fast`, but no `-ultrafast` variants. Their full-lane availability is not established, so `codex.fullLane` keeps these models on Lite. Existing Claude-style aliases are unchanged.
-
-`gpt-6.3-astra` is built in as a Responses Lite model, including when `codex.fullLane` is enabled. Its Fast variant is `gpt-6.3-astra-fast` (`priority`); the Codex catalog does not advertise an `-ultrafast` variant.
+`gpt-6.2-sol`, `gpt-6.2-astra`, and `gpt-6.3-astra` are built in even without a local Codex model cache. They use Responses Lite by default and honor `codex.fullLane`. Each has a `-fast` variant (`priority`); the proxy does not advertise `-ultrafast` variants for these models. Existing Claude-style aliases are unchanged.
 
 Claude-style aliases map to Codex models: `haiku` and `claude-haiku-*` to `gpt-6-luna`, `sonnet` and `claude-sonnet-*` to `gpt-5.6-terra`, and `opus`, `fable`, `claude-opus-*` (including `claude-opus-5-5`), and `claude-fable-*` to `gpt-6-sol`.
 
@@ -90,8 +88,9 @@ The gpt-5.6 and gpt-6 families use Responses Lite by default. Lite requires
 `parallel_tool_calls: false`, so function tools run serially. Set
 `codex.fullLane: true` or `CCP_CODEX_FULL_LANE=1` to use the full Responses lane
 for `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-6-astra`, `gpt-6-sol`, `gpt-6.1-sol`,
-and `gpt-6.1-terra`. This permits parallel calls; the model still decides whether to batch tools, and explicit
-client restrictions on parallel tools remain effective.
+`gpt-6.1-terra`, `gpt-6.2-sol`, `gpt-6.2-astra`, and `gpt-6.3-astra`, including
+their `-fast` variants. This permits parallel calls; the model still decides
+whether to batch tools, and explicit client restrictions remain effective.
 
 This is not a universal lane override: catalog-only models keep the lane
 specified in the local Codex model cache. Luna models stay on Lite.
@@ -141,6 +140,8 @@ With default continuation, the first request carries full input; compatible foll
 
 An absent, malformed, or ambiguous identity does not reject the HTTP request; that request proceeds without continuation or WebSocket reuse. If the originating socket is missing, dead, or has been replaced, the proxy selects full translated input before writing to a replacement connection. A server-side missing-parent error permits one full-context recovery before semantic output; interrupted output is an error, never an invented successful completion. Continuation and connection state is held only in memory and is lost when the proxy restarts.
 
+Recognized Claude Code background requests, including suggestions, `/btw`, summaries, and renames, get a separate continuation owner and WebSocket instead of changing Main's state. Standalone `/alpha/search` uses a separate upstream search ID for each direct Agent, so sibling searches can run concurrently. Hosted search is unchanged.
+
 Detected auto-review classifier subrequests are intentionally stateless even when valid session and Agent headers are present. They neither consume nor publish continuation or WebSocket ownership.
 
 ## Stream completion and usage
@@ -149,9 +150,11 @@ HTTP and WebSocket preserve upstream event order. Read tool arguments are buffer
 
 For streaming Messages over HTTP, answer text streams immediately, but successful completion waits for a validated response-body EOF. A malformed, truncated, or post-terminal JSON tail produces an error instead of success.
 
-After semantic output is committed, failures or EOF produce a typed SSE error without a successful `message_stop`, a reusable response parent, or transparent regeneration. Ambiguous WebSocket writes return `x-should-retry:false`. Cancelled consumers and continuously full downstream queues release their exact attempt; the queue stall budget remains 300 seconds.
+After semantic output is committed, failures or EOF produce a typed SSE error without a successful `message_stop`, a reusable response parent, or transparent regeneration. Before semantic output, an ordinary connection drop after a full-context recovery can use the existing WebSocket retry budget; another missing-parent error ends that recovery. Ambiguous WebSocket writes return `x-should-retry:false`. Cancelled consumers and continuously full downstream queues release their exact attempt; the queue stall budget remains 300 seconds.
 
-A truly empty reply after all tool calls finish successfully gets one full-context retry. A second empty reply may end the turn only with an explicit `completed` status and no new user instructions. This exception applies before visible output; thinking without an answer and a tool call interrupted before the terminal event remain errors.
+A quota snapshot by itself does not end a response. If the WebSocket then closes without a terminal event and the current attempt confirmed a spent window with no credits, the proxy reports a rate-limit error without regenerating the request.
+
+A truly empty reply after all tool calls finish successfully gets one full-context retry. A second empty reply may end the turn only with an explicit `completed` status and no new user instructions. Known passive token and budget reminders do not count as new instructions; hooks and other reminder text do. This exception applies before visible output; thinking without an answer and a tool call interrupted before the terminal event remain errors.
 
 Live input counts are local estimates. Provider totals replace estimates when reported, and only provider observations enter authoritative session totals and rates. Output totals can include reasoning and tools; the monitor labels them `provider-total`. Missing reasoning breakdown remains unknown. Response-ready, first body yield, EOF and cancellation are distinct local milestones, not network acknowledgement or UI rendering.
 
@@ -169,11 +172,17 @@ For streaming compact requests, the proxy sends an early SSE ping after validati
 
 ## OpenAI-compatible APIs
 
-`CCP_CODEX_RESPONSES_API=1` enables both `POST /v1/responses` and `POST /v1/chat/completions`. The setting is under Codex configuration, but the routes also accept Kimi, Grok, OpenCode Go, and Cursor models.
+`CCP_CODEX_RESPONSES_API=1` enables both `POST /v1/responses` and `POST /v1/chat/completions` for Codex-routable models.
 
 The Responses route preserves native JSON or SSE response bodies for registered Codex models. The Chat Completions route translates standard text messages, reasoning effort, JSON object or JSON Schema output, and buffered or streaming responses. Its omitted reasoning effort defaults to `medium`; the proxy-wide Codex effort override still takes precedence.
 
 The proxy replaces incoming credentials with stored Codex auth for both routes. Response retrieval or deletion, function calling through Chat Completions, and WebSocket ingress are outside their scope. See [HTTP API](../reference/http-api.md) for supported Chat Completions fields and error behavior.
+
+## Audio transcriptions
+
+`CCP_CODEX_TRANSCRIPTIONS_API=1` separately enables `POST /v1/audio/transcriptions`
+using the same ChatGPT login. See [HTTP API](../reference/http-api.md#post-v1audiotranscriptions)
+for the supported upload contract.
 
 ## Images API
 

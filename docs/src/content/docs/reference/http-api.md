@@ -1,9 +1,9 @@
 ---
 title: HTTP API
-description: Local routes for health checks, Anthropic Messages, token counts, model discovery, OpenAI-compatible requests, and Codex images.
+description: Local routes for health checks, Anthropic Messages, token counts, model discovery, OpenAI-compatible requests, Codex images, and audio transcriptions.
 ---
 
-The server exposes the Anthropic and OpenAI routes supported by the proxy. Each route uses the configured provider credential for the selected model.
+The server exposes the Anthropic and OpenAI routes supported by the proxy. Codex is the only upstream.
 
 **No client authentication.** The listener accepts requests without validating `Authorization` or `x-api-key`. Loopback is the default. Protect every non-loopback listener with a firewall or authenticating reverse proxy.
 
@@ -15,7 +15,7 @@ Liveness check:
 {"ok":true}
 ```
 
-It does not verify provider credentials or upstream availability.
+It does not verify Codex credentials or upstream availability.
 
 ## `GET /monitor`
 
@@ -25,15 +25,23 @@ The JSON envelope contains `version: 1` and a `snapshot` with the proxy start ti
 
 The `monitor` CLI polls this endpoint. There is no corresponding mutation or shutdown endpoint. Attaching or disconnecting a viewer does not change proxy lifetime or request accounting.
 
+## `GET /usage`
+
+Returns the latest in-memory Codex rate-limit snapshot as `{"codex": ...}`,
+with `rate_limits`, `credits`, and `captured_at_unix` when available. Before
+Codex reports usage, `codex` is `null`. This read does not contact the upstream.
+The bundled Claude Code status line uses it for quota display. Unlike `/monitor`,
+`/usage` does not enforce loopback itself; protect any non-loopback listener.
+
 ## `POST /v1/messages`
 
 Accepts an Anthropic Messages request in streaming or non-streaming mode. `POST /v1/messages?beta=true` reaches the same route.
 
-The request `model` selects the provider. The proxy translates supported message content, system prompts, thinking settings, tool definitions, tool choice, tool calls, tool results, images, output configuration, metadata, and streaming behavior according to the provider.
+The proxy resolves the requested Codex model and translates supported message content, system prompts, thinking settings, tools, images, output configuration, and metadata into the Codex protocol.
 
-Streaming responses use Anthropic SSE events such as `message_start`, `content_block_start`, `content_block_delta`, `content_block_stop`, `message_delta`, and `message_stop`. Non-streaming requests are accumulated from the provider's stream.
+Streaming responses use Anthropic SSE events such as `message_start`, `content_block_start`, `content_block_delta`, `content_block_stop`, `message_delta`, and `message_stop`. Non-streaming requests are accumulated from the Codex stream.
 
-Unknown models return HTTP 400 with the supported catalog. Missing provider auth returns HTTP 401.
+Unknown models return HTTP 400 with the supported catalog. Missing Codex auth returns HTTP 401.
 
 ## `POST /v1/messages/count_tokens`
 
@@ -43,26 +51,28 @@ Accepts the same basic Anthropic request shape and returns:
 {"input_tokens":1234}
 ```
 
-Codex tokenizes text locally with `o200k_base` and adds estimates for images, encrypted reasoning, and protocol framing. Kimi, Grok, and OpenCode Go use local text heuristics, while Cursor estimates the rendered prompt from its character length. Counts support Claude Code compaction behavior and are estimates rather than provider billing values.
+Codex tokenizes text locally with `o200k_base` and adds estimates for images, encrypted reasoning, and protocol framing. Counts support Claude Code compaction behavior and are estimates rather than provider billing values.
 
 Codex count preparation runs outside the async request workers, with at most two executing jobs and four admitted waiters. Excess count requests receive HTTP 503 with `overloaded_error` and a message identifying local token-counting CPU capacity. This does not indicate upstream quota exhaustion and makes no upstream call. Cancelling an executing request keeps its capacity occupied until the local job finishes; cancelling a waiter frees its admission. The job limit bounds counting concurrency, not decoded request bytes or total process memory. Live streams use a cheap local estimate and replace it with provider usage when reported.
 
 ## `GET /v1/models`
 
-Returns Anthropic-shaped model discovery:
+Returns Anthropic-shaped model discovery (illustrative single-entry response):
 
 ```json
 {
+  "object": "list",
   "data": [
     {
       "type": "model",
+      "object": "model",
       "id": "gpt-6-sol",
       "display_name": "gpt-6-sol (codex)"
     }
   ],
   "has_more": false,
   "first_id": "gpt-6-sol",
-  "last_id": "cursor:gpt-5.5"
+  "last_id": "gpt-6-sol"
 }
 ```
 
@@ -72,30 +82,19 @@ Claude Code gateway discovery filters IDs according to its own model rules. See 
 
 ## `POST /v1/chat/completions`
 
-Enable this route with `CCP_CODEX_RESPONSES_API=1` or `codex.responsesApi: true`. The `model` field selects Codex, Kimi, Grok, OpenCode Go, or Cursor. The proxy ignores incoming bearer credentials and uses the configured provider credential.
+Enable this route with `CCP_CODEX_RESPONSES_API=1` or `codex.responsesApi: true`. Specify a supported Codex model or a recognized Claude alias.
 
 ```sh
 curl http://127.0.0.1:18765/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"kimi-k2.6","messages":[{"role":"user","content":"Hello"}]}'
+  -d '{"model":"gpt-6-sol","messages":[{"role":"user","content":"Hello"}]}'
 ```
 
-For Kimi, Grok, OpenCode Go, and Cursor, the route accepts:
+This path supports text messages, `reasoning_effort`, `response_format`, `stream_options.include_usage`, `temperature`, `top_p`, and `user`. Reasoning effort defaults to `medium`, and the proxy-wide Codex effort setting takes precedence. Function calls, images, audio, log probabilities, multiple choices, storage, and output token limits are not supported on the Codex Chat Completions path.
 
-- `system`, `developer`, `user`, `assistant`, and `tool` messages
-- text, supported user images, function calls, and tool results
-- function tools, `tool_choice`, and `parallel_tool_calls`
-- `max_tokens` or `max_completion_tokens`
-- `reasoning_effort`
-- streaming, non-streaming responses, and `stream_options.include_usage`
+Non-streaming requests return a `chat.completion` object. Streaming requests return `chat.completion.chunk` events followed by `data: [DONE]`.
 
-For Grok, `reasoning_effort` accepts `none`, `low`, `medium`, `high`, `xhigh`, and `max`. `xhigh` is available at full strength on `grok-4.6`; `xhigh` and `max` map to `high` for other registered Grok models.
-
-Codex uses its own compatibility path. It supports text messages, `reasoning_effort`, `response_format`, `stream_options.include_usage`, `temperature`, `top_p`, and `user`. Reasoning effort defaults to `medium`, and the proxy-wide Codex effort setting takes precedence. Function calls, images, audio, log probabilities, multiple choices, storage, and output token limits are not supported on the Codex Chat Completions path.
-
-Non-streaming requests return a `chat.completion` object. Streaming requests return `chat.completion.chunk` events followed by `data: [DONE]`. Grok citations are included in message annotations.
-
-Unsupported non-null fields return `invalid_request_error` with the field named in `error.param`. Cursor tools are limited to `Read`, `Write`, and `Bash`. They require `stream: true` and a stable session header.
+Unsupported non-null fields return `invalid_request_error` with the field named in `error.param`.
 
 ## `POST /v1/images/generations`
 
@@ -124,54 +123,58 @@ Multipart PNG, JPEG, WebP, and GIF signatures are validated and translated to Co
 
 The Images API is an internal ChatGPT Codex integration, not the public OpenAI Platform Images API. It consumes the signed-in ChatGPT account's entitlement and quota, and the internal contract can change independently of the public API.
 
+## `POST /v1/audio/transcriptions`
+
+This route exists only when `CCP_CODEX_TRANSCRIPTIONS_API=1` or
+`codex.transcriptionsApi` is true. Upload `multipart/form-data` with one `file`
+field (up to 25 MiB) and optional `language`. A text `model` field is accepted
+for client compatibility but does not choose the upstream model. The JSON
+result has a `text` field. The route uses the proxy's ChatGPT sign-in, not an
+OpenAI Platform API key.
+
 ## `POST /v1/responses`
 
-Enable this route with `CCP_CODEX_RESPONSES_API=1` or `codex.responsesApi: true`. The `model` field selects Codex, Kimi, Grok, OpenCode Go, or Cursor.
+Enable this route with `CCP_CODEX_RESPONSES_API=1` or `codex.responsesApi: true`.
+Requests use the native Codex Responses protocol and retain native JSON or SSE
+output. This path supports native tools and forwards `parallel_tool_calls`
+unchanged. Chat Completions does not support function tools.
 
 ```sh
 curl http://127.0.0.1:18765/v1/responses \
   -H 'Content-Type: application/json' \
-  -d '{"model":"grok-4.5","input":"Hello"}'
+  -d '{"model":"gpt-6-sol","input":"Hello"}'
 ```
 
-Codex models use native Responses passthrough, including native JSON and SSE output. For Kimi, Grok, OpenCode Go, and Cursor, the route accepts:
-
-- string input or message items
-- `instructions`
-- function calls, function-call outputs, tools, `tool_choice`, and `parallel_tool_calls`
-- `max_output_tokens`
-- `reasoning.effort`
-- streaming or non-streaming output
-
-For Grok, `reasoning.effort` accepts `none`, `low`, `medium`, `high`, `xhigh`, and `max`, with model-specific mapping for the highest levels.
-
-Responses include the accepted tool settings. Grok search appears as a `web_search_call`, with sources in URL citation annotations. When a provider reaches its output token limit, the response status is `incomplete` and the reason is `max_output_tokens`.
-
-`store: true` and other unsupported non-null fields return an error. Stored response retrieval, deletion, and WebSocket client connections are not supported.
-
-### Parallel tool calls
-
-The shared Kimi, Grok, and Cursor ingress accepts boolean `parallel_tool_calls` on both OpenAI routes. `false` preserves serial tool execution through translation, while `true` selects parallel tool execution. Omitting the field uses the provider default. Non-boolean values return an `invalid_request_error` with `parallel_tool_calls` in `error.param`.
-
-The setting applies without changing the requested `tool_choice` mode. This includes omitted or `auto` choices, `none`, `required`, and named functions. Internally, an explicit OpenAI setting determines the equivalent Anthropic `tool_choice.disable_parallel_tool_use` value. Anthropic Messages requests can set `disable_parallel_tool_use` directly. Kimi and Grok receive the corresponding upstream `parallel_tool_calls` value, and Cursor's bridged tool loop remains serial between client tool results.
-
-Codex Responses uses native passthrough and forwards `parallel_tool_calls` unchanged. Codex Chat Completions has its own field allowlist and rejects `parallel_tool_calls` because that path does not support function tools.
+Stored response retrieval, deletion, and WebSocket ingress are not supported.
 
 ## OpenAI routing, sessions, and errors
 
-Both OpenAI routes strip a trailing `[1m]`, resolve configured aliases, and choose the provider from `model`. Aliases follow `aliasProvider`, while explicit provider model IDs keep their provider. Unknown models return HTTP 400 with the supported model list.
+Responses and Chat Completions strip a trailing `[1m]` and resolve recognized
+Claude aliases to Codex. Unknown models return HTTP 400 with the supported
+model list. Incoming bearer credentials are ignored in favor of the proxy's
+Codex OAuth session.
 
-For requests that need a stable session, set one of these headers:
+For requests that need a stable session, set one of these headers, in order
+of precedence:
 
 - `x-claude-code-session-id`
 - `session_id`
 - `x-client-request-id`
 
-The proxy uses the first non-empty value. Cursor tool calls require a stable session. Session affinity also applies to providers that support it.
+Errors generated by the proxy use the OpenAI error format. Rate-limit responses
+preserve `Retry-After` when provided. Native Responses preserves the status and
+body of a forwarded upstream response. After HTTP 200 it passes upstream SSE
+bytes through, including malformed or oversized frames that the monitor or
+traffic capture may skip. A later body read failure ends the stream without
+changing the HTTP status.
 
-Authentication, permission, rate-limit, invalid-request, and provider failures use the OpenAI error format. Rate-limit responses keep the provider's `Retry-After` header. Malformed or oversized provider streams return a gateway error.
+Chat Completions parses upstream SSE instead. Invalid event JSON or a stream
+that ends without a completion produces an OpenAI gateway error for non-streaming
+requests, or an OpenAI error event followed by `[DONE]` for streaming requests.
+Diagnostic capture limits do not impose an HTTP response size limit.
 
-The monitor and logs show the selected provider and model. Traffic capture records request and response data for debugging, including prompts and tool content, so treat the capture directory as sensitive.
+The monitor and logs show the selected model. Traffic capture can record
+prompts and tool content; treat captures as sensitive.
 
 ## Other routes
 

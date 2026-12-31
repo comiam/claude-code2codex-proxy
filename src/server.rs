@@ -6,11 +6,6 @@ use crate::{
     brave,
     logging::{Logger, REDACT_KEYS, create_logger},
     monitor::{DeliveryEvent, EndpointKind, MonitorHandle},
-    openai_compat::{
-        MAX_OPENAI_REQUEST_BYTES, OpenAiError, OpenAiSurface,
-        request::{extract_model, parse_request},
-        stream::openai_response as render_openai_response,
-    },
     project,
     provider::RequestContext,
     providers::codex::{
@@ -29,9 +24,13 @@ use crate::{
         },
         translate::request::is_compact_messages_request,
     },
-    registry::{Registry, normalize_incoming_model},
+    providers::translate_shared::{is_claude_auto_review_request, review_system_text},
+    registry::{
+        Registry, listed_models, normalize_incoming_model, supported_models_message,
+        supports_model, unknown_model_message,
+    },
     request_identity::{CLAUDE_AGENT_HEADER, CLAUDE_PARENT_AGENT_HEADER, ConversationIdentity},
-    session::{self, SessionState},
+    session,
     traffic::{TrafficCaptureOptions, create_traffic_capture},
 };
 use axum::{
@@ -53,9 +52,8 @@ use std::time::Instant;
 use tokio::net::TcpListener;
 use uuid::Uuid;
 
-const CLAUDE_AUTO_REVIEW_SYSTEM_PREFIX: &str =
-    "You are a security monitor for autonomous AI coding agents.";
 const CODEX_AUTO_REVIEW_MODEL: &str = "gpt-6-luna";
+const MAX_OPENAI_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 const SERVER_REVIEW_BETA: &str = "dangerous-tool-use";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,35 +104,6 @@ struct AutoReviewRoute {
     override_model: String,
 }
 
-fn is_claude_auto_review_request(body: &crate::anthropic::schema::MessagesRequest) -> bool {
-    if body.stream {
-        return false;
-    }
-
-    let has_tools = body
-        .extra
-        .get("tools")
-        .and_then(Value::as_array)
-        .is_some_and(|tools| !tools.is_empty());
-    if has_tools {
-        return false;
-    }
-
-    body.extra.get("system").is_some_and(|system| {
-        review_system_text(system).any(|text| text.starts_with(CLAUDE_AUTO_REVIEW_SYSTEM_PREFIX))
-    })
-}
-
-fn review_system_text(system: &Value) -> impl Iterator<Item = &str> {
-    system.as_str().into_iter().chain(
-        system
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|block| block.get("text")?.as_str()),
-    )
-}
-
 fn brave_auto_review_reply(body: &MessagesRequest) -> Option<&'static str> {
     let stops = body.extra.get("stop_sequences").and_then(Value::as_array);
     let has_stop =
@@ -170,7 +139,6 @@ fn apply_auto_review_model(
     body: &mut crate::anthropic::schema::MessagesRequest,
     count_tokens: bool,
     configured_model: Option<&str>,
-    original_provider: &str,
 ) -> Option<AutoReviewRoute> {
     if count_tokens || !is_claude_auto_review_request(body) {
         return None;
@@ -178,7 +146,7 @@ fn apply_auto_review_model(
 
     let override_model = configured_model
         .filter(|model| !model.is_empty())
-        .or((original_provider == "codex").then_some(CODEX_AUTO_REVIEW_MODEL))?;
+        .unwrap_or(CODEX_AUTO_REVIEW_MODEL);
     let route = AutoReviewRoute {
         requested_model: body.model.clone()?,
         override_model: override_model.to_string(),
@@ -227,7 +195,17 @@ pub async fn serve_listener(
     monitor: Option<MonitorHandle>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
+    crate::paths::validate_config_dir()?;
     let local_addr = listener.local_addr()?;
+    if crate::config::load_config().ignored_legacy_alias_provider {
+        create_logger("config").warn(
+            "legacy_alias_provider_ignored",
+            Some(Map::from_iter([(
+                "message".into(),
+                json!("The legacy alias provider selection is ignored; Claude aliases use Codex."),
+            )])),
+        );
+    }
     let port = local_addr.port();
     create_logger("server").info(
         "server listening",
@@ -247,7 +225,7 @@ pub async fn serve_listener(
             ),
         ])),
     );
-    let app = app_with_monitor(Arc::new(Registry::with_default_alias()), monitor);
+    let app = app_with_monitor(Arc::new(Registry::default()), monitor);
     axum::serve(
         listener.tap_io(|socket| {
             if let Err(error) = socket.set_nodelay(true) {
@@ -450,20 +428,15 @@ struct ModelsQuery {
 /// Claude Code only adds entries whose id starts with `claude` or `anthropic`,
 /// so the Anthropic-style aliases are what surface in its `/model` picker;
 /// raw provider ids are still listed for other Anthropic-compatible clients.
-async fn handler_models(
-    State(state): State<Arc<AppState>>,
-    Query(query): Query<ModelsQuery>,
-) -> Json<serde_json::Value> {
-    let mut data: Vec<Value> = state
-        .registry
-        .all_supported_models()
+async fn handler_models(Query(query): Query<ModelsQuery>) -> Json<serde_json::Value> {
+    let mut data: Vec<Value> = listed_models()
         .into_iter()
-        .map(|(model, provider)| {
+        .map(|model| {
             json!({
                 "type": "model",
                 "object": "model",
                 "id": model,
-                "display_name": format!("{model} ({provider})"),
+                "display_name": format!("{model} (codex)"),
             })
         })
         .collect();
@@ -1055,80 +1028,32 @@ async fn handler_responses_inner(
             return monitor_response_body(response, request_guard);
         }
     };
-    let (requested_model, normalized_model) = match extract_model(&body) {
+    let (requested_model, normalized_model) = match openai_request_model(&body) {
         Ok(model) => model,
-        Err(error) => return monitor_response_body(error.response(), request_guard),
+        Err(response) => return monitor_response_body(response, request_guard),
     };
+    if let Err(response) = validate_native_request_model(&body) {
+        return monitor_response_body(response, request_guard);
+    }
     let now = current_millis();
     let session_state = session::existing_session(session_id.as_deref(), now);
-    let affinity = session_state
-        .as_ref()
-        .and_then(|session| session.affinity_provider.as_ref());
-    let Some(provider) = state
-        .registry
-        .provider_for_model(&normalized_model, affinity)
-    else {
-        let response = OpenAiError::invalid(
-            format!(
-                "Unknown model \"{normalized_model}\". {}",
-                state.registry.unknown_model_message()
-            ),
-            Some("model"),
-        )
-        .response();
-        return monitor_response_body(response, request_guard);
-    };
-    let parsed = if provider.name() == "codex" {
-        if let Err(response) = validate_native_request_model(&body) {
-            return monitor_response_body(response, request_guard);
-        }
-        None
-    } else {
-        match parse_request(
-            OpenAiSurface::Responses,
-            body.clone(),
-            provider.name(),
-            session_id.as_deref(),
-        ) {
-            Ok(parsed) => Some(parsed),
-            Err(error) => return monitor_response_body(error.response(), request_guard),
-        }
-    };
-    if provider.name() != "codex"
-        && let Some(session_id) = session_id.as_deref()
-    {
-        crate::providers::codex::clear_session_compaction(session_id);
-    }
-    let current = session::record_session_request(
-        session_id.as_deref(),
-        session_state.as_ref(),
-        provider.name(),
-        &normalized_model,
-        now,
-    );
-    let effort = parsed
-        .as_ref()
-        .and_then(|parsed| {
-            parsed
-                .messages
-                .extra
-                .get("output_config")
-                .and_then(|value| value.get("effort"))
-                .and_then(Value::as_str)
-        })
-        .or_else(|| body.pointer("/reasoning/effort").and_then(Value::as_str))
+    let current =
+        session::record_session_request(session_id.as_deref(), session_state.as_ref(), now);
+    let effort = body
+        .pointer("/reasoning/effort")
+        .and_then(Value::as_str)
         .map(str::to_string);
     if let Some(monitor) = state.monitor.as_ref() {
         if let Some(current) = current.as_ref() {
             monitor.session_sequence_resolved(&req_id, current.seq);
         }
-        monitor.provider_selected(&req_id, provider.name(), &normalized_model, effort);
+        monitor.provider_selected(&req_id, "codex", &normalized_model, effort);
     }
     let traffic = create_traffic_capture(TrafficCaptureOptions {
         req_id: req_id.clone(),
         session_id: session_id.clone(),
         session_seq: current.as_ref().map(|session| session.seq),
-        provider: Some(provider.name().to_string()),
+        provider: Some("codex".to_string()),
         state_dir_override: None,
     })
     .map(Arc::new);
@@ -1143,7 +1068,7 @@ async fn handler_responses_inner(
                 "sessionId": &session_id,
                 "sessionSeq": current.as_ref().map(|session| session.seq),
                 "kind": "responses",
-                "provider": provider.name(),
+                "provider": "codex",
                 "model": &normalized_model,
                 "requestedModel": &requested_model,
                 "method": method.as_str(),
@@ -1153,66 +1078,29 @@ async fn handler_responses_inner(
             }),
         );
         capture.write_json("010-openai-responses-request", &body);
-        if let Some(parsed) = parsed.as_ref() {
-            capture.write_json(
-                "015-anthropic-request",
-                &serde_json::to_value(&parsed.messages).unwrap_or_else(|_| json!({})),
-            );
-        }
     }
     let context = RequestContext {
         req_id: req_id.clone(),
         session_id,
         session_seq: current.map(|session| session.seq),
-        provider: provider.name().to_string(),
-        traffic: traffic.clone(),
+        provider: "codex".to_string(),
+        traffic,
         monitor: state.monitor.clone(),
     };
-    let response = if let Some(parsed) = parsed {
-        match provider
-            .generate_anthropic_stream(parsed.messages, context)
-            .await
-        {
-            Ok(generation) => {
-                if let Some(capture) = traffic.as_ref() {
-                    capture.write_json(
-                        "016-model-resolution",
-                        &json!({"requestedModel":requested_model,"resolvedModel":generation.resolved_model}),
-                    );
-                }
-                match render_openai_response(
-                    OpenAiSurface::Responses,
-                    generation,
-                    parsed.stream,
-                    parsed.include_usage,
-                    parsed.response_metadata,
-                    traffic.clone(),
-                )
-                .await
-                {
-                    Ok(response) => response,
-                    Err(error) => error.response(),
-                }
-            }
-            Err(error) => OpenAiError::from(error).response(),
-        }
-    } else {
-        match state.native_responses.as_ref() {
-            Some(backend) => backend.handle(body, context).await,
-            None => openai_error(
-                StatusCode::NOT_FOUND,
-                "not_found_error",
-                "Native Responses API is disabled",
-                None,
-                None,
-            ),
-        }
+    let response = match state.native_responses.as_ref() {
+        Some(backend) => backend.handle(body, context).await,
+        None => openai_error(
+            StatusCode::NOT_FOUND,
+            "not_found_error",
+            "Native Responses API is disabled",
+            None,
+            None,
+        ),
     };
-    log_routed_openai_request_completed(
+    log_native_request_completed(
         &log,
         &req_id,
         "responses",
-        provider.name(),
         Some(&normalized_model),
         response.status(),
         started_at,
@@ -1299,84 +1187,30 @@ async fn handler_chat_completions_inner(
             return monitor_response_body(response, request_guard);
         }
     };
-    let (requested_model, normalized_model) = match extract_model(&body) {
+    let (requested_model, normalized_model) = match openai_request_model(&body) {
         Ok(model) => model,
+        Err(response) => return monitor_response_body(response, request_guard),
+    };
+    let translated = match translate_request(body.clone()) {
+        Ok(translated) => translated,
         Err(error) => return monitor_response_body(error.response(), request_guard),
     };
     let now = current_millis();
     let session_state = session::existing_session(session_id.as_deref(), now);
-    let affinity = session_state
-        .as_ref()
-        .and_then(|session| session.affinity_provider.as_ref());
-    let Some(provider) = state
-        .registry
-        .provider_for_model(&normalized_model, affinity)
-    else {
-        let response = OpenAiError::invalid(
-            format!(
-                "Unknown model \"{normalized_model}\". {}",
-                state.registry.unknown_model_message()
-            ),
-            Some("model"),
-        )
-        .response();
-        return monitor_response_body(response, request_guard);
-    };
-    let (translated, parsed) = if provider.name() == "codex" {
-        let translated = match translate_request(body.clone()) {
-            Ok(translated) => translated,
-            Err(error) => return monitor_response_body(error.response(), request_guard),
-        };
-        (Some(translated), None)
-    } else {
-        let parsed = match parse_request(
-            OpenAiSurface::ChatCompletions,
-            body.clone(),
-            provider.name(),
-            session_id.as_deref(),
-        ) {
-            Ok(parsed) => parsed,
-            Err(error) => return monitor_response_body(error.response(), request_guard),
-        };
-        (None, Some(parsed))
-    };
-    if provider.name() != "codex"
-        && let Some(session_id) = session_id.as_deref()
-    {
-        crate::providers::codex::clear_session_compaction(session_id);
-    }
-    let current = session::record_session_request(
-        session_id.as_deref(),
-        session_state.as_ref(),
-        provider.name(),
-        &normalized_model,
-        now,
-    );
-    let effort = translated
-        .as_ref()
-        .and_then(|translated| translated.effort.clone())
-        .or_else(|| {
-            parsed.as_ref().and_then(|parsed| {
-                parsed
-                    .messages
-                    .extra
-                    .get("output_config")
-                    .and_then(|value| value.get("effort"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            })
-        });
+    let current =
+        session::record_session_request(session_id.as_deref(), session_state.as_ref(), now);
+    let effort = translated.effort.clone();
     if let Some(monitor) = state.monitor.as_ref() {
         if let Some(current) = current.as_ref() {
             monitor.session_sequence_resolved(&req_id, current.seq);
         }
-        monitor.provider_selected(&req_id, provider.name(), &normalized_model, effort.clone());
+        monitor.provider_selected(&req_id, "codex", &normalized_model, effort.clone());
     }
     let traffic = create_traffic_capture(TrafficCaptureOptions {
         req_id: req_id.clone(),
         session_id: session_id.clone(),
         session_seq: current.as_ref().map(|session| session.seq),
-        provider: Some(provider.name().to_string()),
+        provider: Some("codex".to_string()),
         state_dir_override: None,
     })
     .map(Arc::new);
@@ -1391,7 +1225,7 @@ async fn handler_chat_completions_inner(
                 "sessionId": &session_id,
                 "sessionSeq": current.as_ref().map(|session| session.seq),
                 "kind": "chat_completions",
-                "provider": provider.name(),
+                "provider": "codex",
                 "model": &normalized_model,
                 "requestedModel": &requested_model,
                 "effort": &effort,
@@ -1402,70 +1236,30 @@ async fn handler_chat_completions_inner(
             }),
         );
         capture.write_json("010-openai-chat-completions-request", &body);
-        if let Some(translated) = translated.as_ref() {
-            capture.write_json("020-upstream-request", &translated.upstream);
-        }
-        if let Some(parsed) = parsed.as_ref() {
-            capture.write_json(
-                "015-anthropic-request",
-                &serde_json::to_value(&parsed.messages).unwrap_or_else(|_| json!({})),
-            );
-        }
+        capture.write_json("020-upstream-request", &translated.upstream);
     }
     let context = RequestContext {
         req_id: req_id.clone(),
         session_id,
         session_seq: current.map(|session| session.seq),
-        provider: provider.name().to_string(),
-        traffic: traffic.clone(),
+        provider: "codex".to_string(),
+        traffic,
         monitor: state.monitor.clone(),
     };
-    let response = if let Some(translated) = translated {
-        match state.chat_completions.as_ref() {
-            Some(backend) => backend.handle(translated, context).await,
-            None => openai_error(
-                StatusCode::NOT_FOUND,
-                "not_found_error",
-                "Chat Completions API is disabled",
-                None,
-                None,
-            ),
-        }
-    } else {
-        let parsed = parsed.expect("non-Codex request was parsed");
-        match provider
-            .generate_anthropic_stream(parsed.messages, context)
-            .await
-        {
-            Ok(generation) => {
-                if let Some(capture) = traffic.as_ref() {
-                    capture.write_json(
-                        "016-model-resolution",
-                        &json!({"requestedModel":requested_model,"resolvedModel":generation.resolved_model}),
-                    );
-                }
-                match render_openai_response(
-                    OpenAiSurface::ChatCompletions,
-                    generation,
-                    parsed.stream,
-                    parsed.include_usage,
-                    parsed.response_metadata,
-                    traffic.clone(),
-                )
-                .await
-                {
-                    Ok(response) => response,
-                    Err(error) => error.response(),
-                }
-            }
-            Err(error) => OpenAiError::from(error).response(),
-        }
+    let response = match state.chat_completions.as_ref() {
+        Some(backend) => backend.handle(translated, context).await,
+        None => openai_error(
+            StatusCode::NOT_FOUND,
+            "not_found_error",
+            "Chat Completions API is disabled",
+            None,
+            None,
+        ),
     };
-    log_routed_openai_request_completed(
+    log_native_request_completed(
         &log,
         &req_id,
         "chat_completions",
-        provider.name(),
         Some(&normalized_model),
         response.status(),
         started_at,
@@ -1511,11 +1305,36 @@ fn parse_native_json_body(body: &[u8]) -> Result<Value, Response> {
     })
 }
 
-fn log_routed_openai_request_completed(
+#[allow(clippy::result_large_err)]
+fn openai_request_model(body: &Value) -> Result<(&str, String), Response> {
+    let invalid = |message, param| {
+        openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            message,
+            param,
+            None,
+        )
+    };
+    let object = body
+        .as_object()
+        .ok_or_else(|| invalid("Request body must be a JSON object".to_owned(), None))?;
+    let requested = object
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|model| !model.is_empty())
+        .ok_or_else(|| invalid("Missing or invalid 'model'".to_owned(), Some("model")))?;
+    let normalized = normalize_incoming_model(requested);
+    if !supports_model(&normalized) {
+        return Err(invalid(unknown_model_message(&normalized), Some("model")));
+    }
+    Ok((requested, normalized))
+}
+
+fn log_native_request_completed(
     log: &Logger,
     req_id: &str,
     endpoint: &str,
-    provider: &str,
     model: Option<&str>,
     status: StatusCode,
     started_at: Instant,
@@ -1525,7 +1344,7 @@ fn log_routed_openai_request_completed(
         Some(serde_json::Map::from_iter([
             ("reqId".to_string(), json!(req_id)),
             ("endpoint".to_string(), json!(endpoint)),
-            ("provider".to_string(), json!(provider)),
+            ("provider".to_string(), json!("codex")),
             ("model".to_string(), json!(model)),
             ("countTokens".to_string(), json!(false)),
             ("status".to_string(), json!(status.as_u16())),
@@ -1544,28 +1363,16 @@ fn log_routed_openai_request_completed(
     );
 }
 
-fn log_native_request_completed(
-    log: &Logger,
-    req_id: &str,
-    endpoint: &str,
-    model: Option<&str>,
-    status: StatusCode,
-    started_at: Instant,
-) {
-    log_routed_openai_request_completed(log, req_id, endpoint, "codex", model, status, started_at);
-}
-
 async fn dispatch_request(
     state: Arc<AppState>,
     req: Request<Body>,
     count_tokens: bool,
 ) -> Response {
-    crate::config::request_scope(async {
-        crate::provider::request_scoped_response(
-            dispatch_request_inner(state, req, count_tokens).await,
-        )
-    })
-    .await
+    // Dispatch composes the routing, retry and streaming futures. Keep it
+    // out of the surrounding handler's stack without detaching cancellation.
+    let dispatch = Box::pin(dispatch_request_inner(state, req, count_tokens));
+    crate::config::request_scope(async { crate::provider::request_scoped_response(dispatch.await) })
+        .await
 }
 
 async fn dispatch_request_inner(
@@ -1604,12 +1411,10 @@ async fn dispatch_request_inner(
         .map(str::to_string);
     // Provider and telemetry context uses the raw session header; trusted
     // session state uses the canonical control-command identity when available.
-    let state_session_id = match conversation_identity.as_ref() {
-        Some(ConversationIdentity::Main(session) | ConversationIdentity::Agent(session, _)) => {
-            Some(session.as_str())
-        }
-        None => session_id.as_deref(),
-    };
+    let state_session_id = conversation_identity
+        .as_ref()
+        .map(ConversationIdentity::session_id)
+        .or(session_id.as_deref());
     if let Some(monitor) = state.monitor.as_ref() {
         monitor.request_started(&req_id, session_id.clone(), None, endpoint);
     }
@@ -1752,7 +1557,7 @@ async fn dispatch_request_inner(
                 "invalid_request_error",
                 format!(
                     "Missing \"model\" in request body. {}",
-                    state.registry.unknown_model_message()
+                    supported_models_message()
                 ),
             );
             log_request_completed(
@@ -1792,23 +1597,18 @@ async fn dispatch_request_inner(
 
     let mut normalized_model = normalize_incoming_model(model);
     body.model = Some(normalized_model.clone());
-    let session_state = if let Some(session_id) = state_session_id {
-        session::existing_session(Some(session_id), now)
+    let requested_model_supported = supports_model(&normalized_model);
+    let session_state = if requested_model_supported {
+        session::existing_session(state_session_id, now)
     } else {
         None
     };
-    let session_affinity = session_state
-        .as_ref()
-        .and_then(|state| state.affinity_provider.as_ref());
-    let original_provider = state
-        .registry
-        .provider_for_model(&normalized_model, session_affinity);
     let is_auto_review = !count_tokens && is_claude_auto_review_request(&body);
     let is_compact = !count_tokens && is_compact_messages_request(&body);
     let is_standalone_search =
         !count_tokens && crate::providers::codex::search::is_standalone_search_request(&body);
     let is_ordinary = !count_tokens && !is_auto_review && !is_compact && !is_standalone_search;
-    if !count_tokens {
+    if !count_tokens && requested_model_supported {
         let local_reply = if is_auto_review {
             if conversation_identity.is_some()
                 && session_state
@@ -1867,78 +1667,66 @@ async fn dispatch_request_inner(
             };
         }
     }
-    let configured_auto_review_model = crate::config::auto_review_model();
-    let auto_review_route = original_provider.as_ref().and_then(|provider| {
-        apply_auto_review_model(
-            &mut body,
-            count_tokens,
-            configured_auto_review_model.as_deref(),
-            provider.name(),
-        )
-    });
-    if auto_review_route.is_some() {
+    let auto_review_route = if requested_model_supported {
+        let configured_model = crate::config::auto_review_model();
+        apply_auto_review_model(&mut body, count_tokens, configured_model.as_deref())
+    } else {
+        None
+    };
+    let model_supported = if auto_review_route.is_some() {
         normalized_model = normalize_incoming_model(body.model.as_deref().expect("override model"));
         body.model = Some(normalized_model.clone());
-    }
-
-    let provider = if auto_review_route.is_some() {
-        state.registry.provider_for_model(&normalized_model, None)
+        supports_model(&normalized_model)
     } else {
-        original_provider
+        requested_model_supported
     };
 
-    let provider = match provider {
-        Some(provider) => provider,
-        None => {
-            log.warn(
-                "unknown model",
-                Some(serde_json::Map::from_iter([
-                    ("reqId".to_string(), json!(&req_id)),
-                    ("model".to_string(), json!(&normalized_model)),
-                ])),
-            );
-            let response = json_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                format!(
-                    "Unknown model \"{normalized_model}\". {}",
-                    state.registry.unknown_model_message()
-                ),
-            );
-            log_request_completed(
-                &log,
-                RequestLogContext {
-                    req_id: &req_id,
-                    provider: None,
-                    model: Some(&normalized_model),
-                    count_tokens,
-                    status: response.status(),
-                    started_at,
-                },
-            );
-            let (response, details) = record_failed_response(
-                &log,
-                FailedResponseLogContext {
-                    req_id: &req_id,
-                    provider: None,
-                    model: Some(&normalized_model),
-                    count_tokens,
-                    started_at,
-                },
-                response,
-            )
-            .await;
-            request_guard.failed(
-                response.status(),
-                details
-                    .as_ref()
-                    .map(|details| details.message.as_str())
-                    .unwrap_or("Unknown model")
-                    .to_string(),
-            );
-            return with_request_id(response, &req_id);
-        }
-    };
+    if !model_supported {
+        log.warn(
+            "unknown model",
+            Some(serde_json::Map::from_iter([
+                ("reqId".to_string(), json!(&req_id)),
+                ("model".to_string(), json!(&normalized_model)),
+            ])),
+        );
+        let response = json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            unknown_model_message(&normalized_model),
+        );
+        log_request_completed(
+            &log,
+            RequestLogContext {
+                req_id: &req_id,
+                provider: None,
+                model: Some(&normalized_model),
+                count_tokens,
+                status: response.status(),
+                started_at,
+            },
+        );
+        let (response, details) = record_failed_response(
+            &log,
+            FailedResponseLogContext {
+                req_id: &req_id,
+                provider: None,
+                model: Some(&normalized_model),
+                count_tokens,
+                started_at,
+            },
+            response,
+        )
+        .await;
+        request_guard.failed(
+            response.status(),
+            details
+                .as_ref()
+                .map(|details| details.message.as_str())
+                .unwrap_or("Unknown model")
+                .to_string(),
+        );
+        return with_request_id(response, &req_id);
+    }
 
     // Parse only the current explicitly expanded user invocation. Classifier
     // requests must never receive an acknowledgment as a security-review answer.
@@ -1951,9 +1739,6 @@ async fn dispatch_request_inner(
                 if command.is_some() {
                     if is_auto_review {
                         return Err("Proxy-speed cannot be changed by an auxiliary auto-review request".to_string());
-                    }
-                    if provider.name() != "codex" {
-                        return Err("Proxy-speed applies only to Codex models".to_string());
                     }
                     let resolved = crate::providers::codex::translate::model_allowlist::resolve_model_request_with_config_override(&normalized_model, true);
                     crate::providers::codex::translate::model_allowlist::assert_allowed_model(&resolved.model)
@@ -1971,7 +1756,7 @@ async fn dispatch_request_inner(
                 &log,
                 RequestLogContext {
                     req_id: &req_id,
-                    provider: Some(provider.name()),
+                    provider: Some("codex"),
                     model: Some(&normalized_model),
                     count_tokens,
                     status: response.status(),
@@ -1986,8 +1771,6 @@ async fn dispatch_request_inner(
         let current = session::record_session_request_with_speed(
             Some(&command.session_id),
             session_state.as_ref(),
-            provider.name(),
-            &normalized_model,
             command.mode,
             now,
         )
@@ -2024,9 +1807,9 @@ async fn dispatch_request_inner(
     body = crate::proxy_speed::sanitized_request(&body);
     brave::strip_control_history(&mut body);
 
-    body.bypass_provider_model_override = auto_review_route.is_some() && provider.name() == "codex";
+    body.bypass_provider_model_override = auto_review_route.is_some();
 
-    let server_review_requested = if is_ordinary && provider.name() == "codex" {
+    let server_review_requested = if is_ordinary {
         let signals = server_review_signals(&headers, &body);
         if signals.requested() && signals.partial() {
             log.info(
@@ -2050,7 +1833,7 @@ async fn dispatch_request_inner(
                 ("reqId".to_string(), json!(&req_id)),
                 ("requestedModel".to_string(), json!(&route.requested_model)),
                 ("overrideModel".to_string(), json!(&route.override_model)),
-                ("provider".to_string(), json!(provider.name())),
+                ("provider".to_string(), json!("codex")),
             ])),
         );
     }
@@ -2059,22 +1842,21 @@ async fn dispatch_request_inner(
         .ok()
         .flatten()
         .map(str::to_string);
-    let notice_target =
-        if is_ordinary && matches!(conversation_identity, Some(ConversationIdentity::Main(_))) {
-            body.messages
-                .iter_mut()
-                .rev()
-                .find(|message| message.role == "user")
-                .filter(|message| matches!(message.content, Value::String(_) | Value::Array(_)))
-        } else {
-            None
-        };
+    let ownership = (!count_tokens).then(|| {
+        crate::providers::codex::MessagesOwnership::classify(&body, conversation_identity.clone())
+    });
+    let notice_target = if is_ordinary && ownership.as_ref().is_some_and(|owner| owner.is_main()) {
+        body.messages
+            .iter_mut()
+            .rev()
+            .find(|message| message.role == "user")
+            .filter(|message| matches!(message.content, Value::String(_) | Value::Array(_)))
+    } else {
+        None
+    };
     let (current, notice) = session::record_message_request(
         state_session_id,
         session_state.as_ref(),
-        provider.name(),
-        &normalized_model,
-        auto_review_route.is_none(),
         notice_target.is_some(),
         now,
     );
@@ -2092,25 +1874,21 @@ async fn dispatch_request_inner(
             },
         );
     }
-    if !count_tokens
-        && provider.name() == "codex"
-        && auto_review_route.is_none()
-        && conversation_identity.is_some()
-    {
+    if !count_tokens && auto_review_route.is_none() && conversation_identity.is_some() {
         body.proxy_speed_snapshot = current.as_ref().and_then(|state| state.proxy_speed);
     }
     if let Some(monitor) = state.monitor.as_ref() {
         if let Some(current) = current.as_ref() {
             monitor.session_sequence_resolved(&req_id, current.seq);
         }
-        monitor.provider_selected(&req_id, provider.name(), &normalized_model, effort);
+        monitor.provider_selected(&req_id, "codex", &normalized_model, effort);
     }
 
     let traffic = create_traffic_capture(TrafficCaptureOptions {
         req_id: req_id.clone(),
         session_id: session_id.clone(),
         session_seq: current.as_ref().map(|s| s.seq),
-        provider: Some(provider.name().to_string()),
+        provider: Some("codex".to_string()),
         state_dir_override: None,
     })
     .map(Arc::new);
@@ -2126,7 +1904,7 @@ async fn dispatch_request_inner(
                 "sessionId": &session_id,
                 "sessionSeq": current.as_ref().map(|s| s.seq),
                 "kind": if count_tokens { "count_tokens" } else { "messages" },
-                "provider": provider.name(),
+                "provider": "codex",
                 "model": &normalized_model,
                 "method": method.as_str(),
                 "path": &path,
@@ -2144,42 +1922,27 @@ async fn dispatch_request_inner(
         req_id: req_id.clone(),
         session_id,
         session_seq: current.map(|s| s.seq),
-        provider: provider.name().to_string(),
+        provider: "codex".to_string(),
         traffic,
         monitor: state.monitor.clone(),
     };
 
-    let response = if count_tokens {
-        provider.handle_count_tokens(body, context).await
-    } else {
+    let provider = state.registry.clone();
+    let response = if let Some(ownership) = ownership {
         let stream = body.stream;
-        let first_heartbeat_after =
-            if provider.name() == "codex" && is_compact_messages_request(&body) {
-                std::time::Duration::ZERO
-            } else {
-                PENDING_PROVIDER_HEARTBEAT
-            };
-        let request_provider = Arc::clone(&provider);
-        let response = async move {
-            request_provider
-                .handle_messages_with_conversation_identity(
-                    body,
-                    context,
-                    if auto_review_route.is_some() {
-                        None
-                    } else {
-                        conversation_identity
-                    },
-                )
-                .await
+        let first_heartbeat_after = if is_compact_messages_request(&body) {
+            std::time::Duration::ZERO
+        } else {
+            PENDING_PROVIDER_HEARTBEAT
         };
+        let response = async move { provider.handle_messages(body, context, ownership).await };
         if stream {
             keep_pending_provider_alive(
                 response,
                 log.clone(),
                 PendingProviderContext {
                     req_id: req_id.clone(),
-                    provider: provider.name(),
+                    provider: "codex",
                     model: normalized_model.clone(),
                     started_at,
                     first_heartbeat_after,
@@ -2189,12 +1952,14 @@ async fn dispatch_request_inner(
         } else {
             response.await
         }
+    } else {
+        provider.handle_count_tokens(body, context).await
     };
     log_request_completed(
         &log,
         RequestLogContext {
             req_id: &req_id,
-            provider: Some(provider.name()),
+            provider: Some("codex"),
             model: Some(&normalized_model),
             count_tokens,
             status: response.status(),
@@ -2210,7 +1975,7 @@ async fn dispatch_request_inner(
         &log,
         FailedResponseLogContext {
             req_id: &req_id,
-            provider: Some(provider.name()),
+            provider: Some("codex"),
             model: Some(&normalized_model),
             count_tokens,
             started_at,
@@ -2587,7 +2352,7 @@ fn write_error_capture(req_id: &str, document: &Value) -> Option<PathBuf> {
         .flatten()
         .is_none()
     {
-        writer::global().omit(None);
+        writer::omit(None);
         return None;
     }
     let dir = crate::paths::state_dir().join("errors");
@@ -2598,12 +2363,10 @@ fn write_error_capture(req_id: &str, document: &Value) -> Option<PathBuf> {
     ));
     let Some(payload) = writer::bounded_json(&crate::traffic::redact_traffic(document), true)
     else {
-        writer::global().omit(None);
+        writer::omit(None);
         return None;
     };
-    writer::global()
-        .enqueue(Record::file(path.clone(), payload))
-        .then_some(path)
+    writer::enqueue(Record::file(path.clone(), payload)).then_some(path)
 }
 
 fn sanitize_path_part(raw: &str) -> String {
@@ -2779,15 +2542,12 @@ fn current_millis() -> u64 {
         .as_millis() as u64
 }
 
-#[allow(dead_code)]
-fn _unused(session_state: Option<&SessionState>) {
-    let _ = session_state;
-}
-
 #[cfg(test)]
 mod request_id_header_tests {
     #[test]
     fn diagnostic_outcomes_keep_response_readiness_separate_from_completion() {
+        let writer = crate::logging::writer::FixtureWriter::new();
+        let _scope = writer.enter();
         let temp = tempfile::tempdir().unwrap();
         let settings =
             crate::config::CodexRequestSettings::for_env(std::collections::HashMap::from([
@@ -2816,21 +2576,18 @@ mod request_id_header_tests {
                     status,
                     std::time::Instant::now(),
                 );
-                super::log_routed_openai_request_completed(
+                super::log_native_request_completed(
                     &log,
-                    &format!("routed-{suffix}"),
-                    "chat/completions",
-                    "opencode",
-                    Some("model"),
+                    &format!("chat-{suffix}"),
+                    "chat_completions",
+                    Some("gpt-6.1-sol"),
                     status,
                     std::time::Instant::now(),
                 );
             }
             crate::logging::log_file()
         });
-        assert!(crate::logging::flush_diagnostics(
-            std::time::Duration::from_secs(2)
-        ));
+        writer.flush();
         let records: Vec<serde_json::Value> = std::fs::read_to_string(path)
             .unwrap()
             .lines()
@@ -2838,7 +2595,7 @@ mod request_id_header_tests {
             .collect();
         assert_eq!(records.len(), 6);
         for (suffix, status, outcome) in [("ok", 200, "pending"), ("error", 502, "failed")] {
-            for route in ["messages", "native", "routed"] {
+            for route in ["messages", "native", "chat"] {
                 let req_id = format!("{route}-{suffix}");
                 let record = records
                     .iter()
@@ -2856,6 +2613,8 @@ mod request_id_header_tests {
 
     #[test]
     fn cancelled_guards_log_phase_but_finalized_http_errors_do_not() {
+        let writer = crate::logging::writer::FixtureWriter::new();
+        let _scope = writer.enter();
         let temp = tempfile::tempdir().unwrap();
         let settings =
             crate::config::CodexRequestSettings::for_env(std::collections::HashMap::from([
@@ -2873,9 +2632,7 @@ mod request_id_header_tests {
             drop(error);
             crate::logging::log_file()
         });
-        assert!(crate::logging::flush_diagnostics(
-            std::time::Duration::from_secs(2)
-        ));
+        writer.flush();
         let records: Vec<serde_json::Value> = std::fs::read_to_string(path)
             .expect("cancellation diagnostic must be persisted")
             .lines()
@@ -2902,7 +2659,9 @@ mod request_id_header_tests {
 
     #[test]
     fn error_capture_uses_shared_writer_instead_of_inline_filesystem() {
-        let writer = crate::logging::writer::pause_for_fixture();
+        let writer = crate::logging::writer::FixtureWriter::new();
+        let _scope = writer.enter();
+        let pause = writer.pause();
         let temp = tempfile::tempdir().unwrap();
         let settings =
             crate::config::CodexRequestSettings::for_env(std::collections::HashMap::from([
@@ -2916,10 +2675,8 @@ mod request_id_header_tests {
             !path.exists(),
             "error capture performed synchronous filesystem I/O"
         );
-        drop(writer);
-        assert!(crate::logging::flush_diagnostics(
-            std::time::Duration::from_secs(2)
-        ));
+        drop(pause);
+        writer.flush();
         assert!(path.exists());
     }
     use super::{REQUEST_ID_HEADER, RequestMonitorGuard, monitor_response_body};
@@ -3020,21 +2777,59 @@ mod request_id_header_tests {
         assert_eq!(done.delivery.yielded_bytes, 5);
     }
 
-    #[tokio::test]
-    async fn response_ready_is_separate_from_body_yield_and_cancel() {
-        use crate::monitor::{EndpointKind, MonitorHandle, RequestStatus};
+    fn response_with_pending_body() -> Response {
         use futures_util::StreamExt;
-        use http_body_util::BodyExt;
-        let monitor = MonitorHandle::default();
-        monitor.request_started("timing", None, None, EndpointKind::Messages);
-        let response = Response::new(Body::from_stream(
+        Response::new(Body::from_stream(
             futures_util::stream::once(async {
                 Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"early"))
             })
             .chain(futures_util::stream::pending()),
-        ));
+        ))
+    }
+
+    #[tokio::test]
+    async fn provider_stream_failure_then_body_drop_preserves_failure() {
+        use crate::monitor::{EndpointKind, MonitorHandle, RequestStatus};
+        use http_body_util::BodyExt;
+        let monitor = MonitorHandle::default();
+        let req_id = "provider-error-drop";
+        monitor.request_started(req_id, None, None, EndpointKind::Messages);
         let mut body = monitor_response_body(
-            response,
+            response_with_pending_body(),
+            RequestMonitorGuard::new(Some(monitor.clone()), req_id.into()),
+        )
+        .into_body();
+        assert_eq!(
+            body.frame().await.unwrap().unwrap().into_data().unwrap(),
+            "early"
+        );
+        let provider_error = "fixture provider stream failed";
+        monitor.stream_failed(req_id, provider_error);
+        let before_drop = monitor.snapshot();
+        assert_eq!(before_drop.active[0].error.as_deref(), Some(provider_error));
+        assert!(before_drop.recent.is_empty());
+
+        drop(body);
+        let after_drop = monitor.snapshot();
+        assert!(after_drop.active.is_empty());
+        assert_eq!(after_drop.recent.len(), 1);
+        let done = &after_drop.recent[0];
+        assert_eq!(done.status, RequestStatus::Failed);
+        assert_eq!(done.http_status, None);
+        assert!(done.delivery.body_cancelled_at.is_some());
+        assert!(done.delivery.body_finished_at.is_none());
+        assert_eq!(done.delivery.yielded_bytes, 5);
+        assert_eq!(done.error.as_deref(), Some(provider_error));
+    }
+
+    #[tokio::test]
+    async fn response_ready_is_separate_from_body_yield_and_cancel() {
+        use crate::monitor::{EndpointKind, MonitorHandle, RequestStatus};
+        use http_body_util::BodyExt;
+        let monitor = MonitorHandle::default();
+        monitor.request_started("timing", None, None, EndpointKind::Messages);
+        let mut body = monitor_response_body(
+            response_with_pending_body(),
             RequestMonitorGuard::new(Some(monitor.clone()), "timing".into()),
         )
         .into_body();
@@ -3052,6 +2847,11 @@ mod request_id_header_tests {
         drop(body);
         let done = &monitor.snapshot().recent[0];
         assert_eq!(done.status, RequestStatus::Failed);
+        assert_eq!(done.http_status, None);
+        assert_eq!(
+            done.error.as_deref(),
+            Some("Request future ended before completion")
+        );
         assert!(done.delivery.first_body_yield_at.is_some());
         assert!(done.delivery.body_cancelled_at.is_some());
         assert!(done.delivery.body_finished_at.is_none());
@@ -3274,23 +3074,11 @@ mod auto_review_tests {
             false,
             json!([]),
         );
-        let route = apply_auto_review_model(&mut classifier, false, None, "codex")
+        let route = apply_auto_review_model(&mut classifier, false, None)
             .expect("classifier should be routed");
         assert_eq!(route.requested_model, "gpt-5.6-sol");
         assert_eq!(route.override_model, "gpt-6-luna");
         assert_eq!(classifier.model.as_deref(), Some("gpt-6-luna"));
-    }
-
-    #[test]
-    fn non_codex_classifier_keeps_requested_model_without_override() {
-        let mut classifier = request(
-            "You are a security monitor for autonomous AI coding agents.",
-            false,
-            json!([]),
-        );
-        classifier.model = Some("kimi-for-coding".to_string());
-        assert!(apply_auto_review_model(&mut classifier, false, None, "kimi").is_none());
-        assert_eq!(classifier.model.as_deref(), Some("kimi-for-coding"));
     }
 
     #[test]
@@ -3300,63 +3088,10 @@ mod auto_review_tests {
             false,
             json!([]),
         );
-        let route = apply_auto_review_model(&mut classifier, false, Some("grok-4.5"), "codex")
+        let route = apply_auto_review_model(&mut classifier, false, Some("gpt-5.5"))
             .expect("configured classifier should be routed");
-        assert_eq!(route.override_model, "grok-4.5");
-        assert_eq!(classifier.model.as_deref(), Some("grok-4.5"));
-    }
-
-    #[test]
-    fn grok_session_classifier_routes_by_requested_model_or_explicit_override() {
-        use crate::config::AliasProvider;
-        use crate::registry::Registry;
-        use crate::session::{record_message_request, record_session_request};
-
-        let registry = Registry::new(AliasProvider::Codex);
-        let session_id = "grok-session-classifier-routing";
-        let initial = record_session_request(Some(session_id), None, "grok", "grok-4.6", 1)
-            .expect("Grok session");
-        assert_eq!(initial.affinity_provider, None);
-
-        for (requested, configured, expected_provider, expected_model) in [
-            ("claude-sonnet-4-6", None, "codex", "gpt-6-luna"),
-            ("grok-4.6", None, "grok", "grok-4.6"),
-            ("claude-sonnet-4-6", Some("grok-4.6"), "grok", "grok-4.6"),
-            ("gpt-6-luna", Some("grok-4.6"), "grok", "grok-4.6"),
-        ] {
-            let mut classifier = request(
-                "You are a security monitor for autonomous AI coding agents.",
-                false,
-                json!([]),
-            );
-            classifier.model = Some(requested.to_string());
-            let original = registry
-                .provider_for_model(requested, initial.affinity_provider.as_ref())
-                .expect("original provider");
-            let route =
-                apply_auto_review_model(&mut classifier, false, configured, original.name());
-            let model = classifier.model.as_deref().expect("classifier model");
-            let provider = if route.is_some() {
-                registry.provider_for_model(model, None).expect("override")
-            } else {
-                original
-            };
-            assert_eq!(provider.name(), expected_provider);
-            assert_eq!(model, expected_model);
-
-            let after_review = record_message_request(
-                Some(session_id),
-                Some(&initial),
-                provider.name(),
-                model,
-                route.is_none(),
-                false,
-                2,
-            )
-            .0
-            .expect("session after review");
-            assert_eq!(after_review.affinity_provider, None);
-        }
+        assert_eq!(route.override_model, "gpt-5.5");
+        assert_eq!(classifier.model.as_deref(), Some("gpt-5.5"));
     }
 
     #[test]
@@ -3397,9 +3132,7 @@ mod auto_review_tests {
             false,
             json!([]),
         );
-        assert!(
-            apply_auto_review_model(&mut classifier, true, Some("grok-4.5"), "codex").is_none()
-        );
+        assert!(apply_auto_review_model(&mut classifier, true, Some("gpt-5.5")).is_none());
         assert_eq!(classifier.model.as_deref(), Some("gpt-5.6-sol"));
     }
 }

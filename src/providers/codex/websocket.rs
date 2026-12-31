@@ -1,10 +1,11 @@
 use super::StreamSenderExt;
 use std::collections::HashMap;
+use std::io::ErrorKind;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
 use http::HeaderMap;
@@ -22,10 +23,11 @@ use tokio_tungstenite::{
         Message,
         client::IntoClientRequest,
         handshake::{client::generate_key, derive_accept_key},
-        protocol::Role,
+        protocol::{CloseFrame, Role},
     },
 };
 
+use super::ContinuationOwner;
 use crate::logging::{Logger, create_logger};
 use crate::provider::RequestContext;
 use crate::request_identity::ConversationIdentity;
@@ -36,6 +38,7 @@ use super::client::{
     ActualTransport, CodexError, CodexErrorOrigin, CodexResponse, OwnerAwareCodexResponse,
 };
 use super::continuation::ContinuationReservation;
+use super::events::BufferedOutputGuard;
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -51,8 +54,12 @@ pub const WEBSOCKET_MISSING_TERMINAL_DETAIL: &str = "websocket_missing_terminal"
 pub const WEBSOCKET_KEEPALIVE_FAILURE_DETAIL: &str = "websocket_keepalive_failure";
 pub const WEBSOCKET_CONTINUATION_SOCKET_MISSING_DETAIL: &str =
     "websocket_continuation_socket_missing";
+const WEBSOCKET_PROXY_TUNNEL_REJECTED_MESSAGE: &str = "WebSocket proxy tunnel was rejected";
 pub(super) const WEBSOCKET_PROXY_TUNNEL_REJECTED_DETAIL: &str = "websocket_proxy_tunnel_rejected";
+pub(super) const WEBSOCKET_PROXY_TUNNEL_INTERRUPTED_DETAIL: &str =
+    "websocket_proxy_tunnel_interrupted";
 
+const CONNECT_HTTP_VERSIONS: [&[u8]; 2] = [b"HTTP/1.0", b"HTTP/1.1"];
 const MAX_CONNECT_RESPONSE_HEADER_BYTES: usize = 8 * 1024;
 const WEBSOCKET_CONNECT_START_SPACING: Duration = Duration::from_secs(1);
 const WEBSOCKET_CONNECT_FORBIDDEN_COOLDOWN: Duration = Duration::from_secs(3);
@@ -63,12 +70,14 @@ pub type CodexWebSocketEventReceiver =
     tokio::sync::mpsc::Receiver<Result<serde_json::Value, CodexError>>;
 
 pub(crate) struct CodexWebSocketEventStream {
+    http_owns_event_retries: bool,
+    monitors_generation: bool,
     receiver: CodexWebSocketEventReceiver,
     cleanup: Option<StreamCleanup>,
     delivery_aborted: Arc<AtomicBool>,
     socket_id: Arc<AtomicU64>,
-    full_context_retry: Arc<AtomicBool>,
     intervening_failure: Arc<AtomicBool>,
+    staged_opening_control: Arc<AtomicBool>,
     provider_retry_handoff: Arc<AtomicBool>,
     diagnostic_attempt_id: Arc<AtomicU64>,
 }
@@ -77,8 +86,8 @@ pub(crate) struct CodexWebSocketEventStream {
 pub(crate) struct CodexWebSocketSocketIdPublisher {
     delivery_aborted: Arc<AtomicBool>,
     socket_id: Arc<AtomicU64>,
-    full_context_retry: Arc<AtomicBool>,
     intervening_failure: Arc<AtomicBool>,
+    staged_opening_control: Arc<AtomicBool>,
     provider_retry_handoff: Arc<AtomicBool>,
     diagnostic_attempt_id: Arc<AtomicU64>,
 }
@@ -147,30 +156,50 @@ impl CodexWebSocketEventStream {
     ) -> (Self, CodexWebSocketSocketIdPublisher) {
         let delivery_aborted = Arc::new(AtomicBool::new(false));
         let socket_id = Arc::new(AtomicU64::new(0));
-        let full_context_retry = Arc::new(AtomicBool::new(false));
         let intervening_failure = Arc::new(AtomicBool::new(false));
+        let staged_opening_control = Arc::new(AtomicBool::new(false));
         let provider_retry_handoff = Arc::new(AtomicBool::new(false));
         let diagnostic_attempt_id = Arc::new(AtomicU64::new(0));
         (
             Self {
+                http_owns_event_retries: false,
+                monitors_generation: false,
                 receiver,
                 cleanup: None,
                 delivery_aborted: delivery_aborted.clone(),
                 socket_id: socket_id.clone(),
-                full_context_retry: full_context_retry.clone(),
                 intervening_failure: intervening_failure.clone(),
+                staged_opening_control: staged_opening_control.clone(),
                 provider_retry_handoff: provider_retry_handoff.clone(),
                 diagnostic_attempt_id: diagnostic_attempt_id.clone(),
             },
             CodexWebSocketSocketIdPublisher {
                 delivery_aborted,
                 socket_id,
-                full_context_retry,
                 intervening_failure,
+                staged_opening_control,
                 provider_retry_handoff,
                 diagnostic_attempt_id,
             },
         )
+    }
+
+    pub(super) fn with_http_owned_event_retries(mut self) -> Self {
+        self.http_owns_event_retries = true;
+        self
+    }
+
+    pub(super) fn http_owns_event_retries(&self) -> bool {
+        self.http_owns_event_retries
+    }
+
+    pub(super) fn with_generation_monitoring(mut self) -> Self {
+        self.monitors_generation = true;
+        self
+    }
+
+    pub(super) fn monitors_generation(&self) -> bool {
+        self.monitors_generation
     }
 
     pub(super) fn track_attempt(
@@ -178,8 +207,8 @@ impl CodexWebSocketEventStream {
         reservation: Option<&ContinuationReservation>,
         abort_turn: bool,
     ) -> Self {
-        self.cleanup = reservation.cloned().map(|reservation| StreamCleanup {
-            reservation,
+        self.cleanup = reservation.map(|reservation| StreamCleanup {
+            reservation: reservation.cleanup_snapshot(),
             socket_id: self.socket_id.clone(),
             handoff: self.provider_retry_handoff.clone(),
             delivery_aborted: self.delivery_aborted.clone(),
@@ -233,16 +262,16 @@ impl CodexWebSocketEventStream {
         self.diagnostic_attempt_id.clone()
     }
 
-    pub(crate) fn used_full_context_retry(&self) -> bool {
-        self.full_context_retry.load(Ordering::Acquire)
-    }
-
     pub(crate) fn had_intervening_failure(&self) -> bool {
         self.intervening_failure.load(Ordering::Acquire)
     }
 
     pub(crate) fn mark_intervening_failure(&self) {
         self.intervening_failure.store(true, Ordering::Release);
+    }
+
+    pub(super) fn had_staged_opening_control(&self) -> bool {
+        self.staged_opening_control.load(Ordering::Acquire)
     }
 
     pub(crate) fn mark_provider_retry_handoff(&self) {
@@ -285,13 +314,18 @@ impl CodexWebSocketSocketIdPublisher {
             .store(socket_id.unwrap_or(0), Ordering::SeqCst);
     }
 
-    pub(super) fn mark_full_context_retry(&self) {
-        self.full_context_retry.store(true, Ordering::Release);
-        self.mark_intervening_failure();
+    pub(super) fn publish_forwarded_socket(&self, socket_id: Option<u64>) -> bool {
+        self.publish(socket_id);
+        // Pair with the outer guard's abort-store followed by its socket-ID load.
+        socket_id.is_none() || !self.delivery_aborted.load(Ordering::SeqCst)
     }
 
     pub(super) fn mark_intervening_failure(&self) {
         self.intervening_failure.store(true, Ordering::Release);
+    }
+
+    pub(super) fn mark_staged_opening_control(&self) {
+        self.staged_opening_control.store(true, Ordering::Release);
     }
 
     pub(super) fn is_provider_retry_handoff(&self) -> bool {
@@ -311,6 +345,8 @@ pub(super) struct WebSocketProxyConfig {
     matcher: ProxyMatcher,
     tls_config: Arc<rustls::ClientConfig>,
     cache_policy: crate::config::CodexCachePolicy,
+    #[cfg(test)]
+    test_connect_gate: Option<WebSocketConnectGate>,
 }
 
 #[derive(Clone)]
@@ -326,10 +362,9 @@ impl WebSocketProxyConfig {
         all_proxy: Option<&str>,
         no_proxy: Option<&str>,
     ) -> Self {
+        let (http_proxy, https_proxy) =
+            super::client::selected_proxy_urls(http_proxy, https_proxy, all_proxy, no_proxy);
         let mut builder = ProxyMatcher::builder();
-        if let Some(proxy) = all_proxy {
-            builder = builder.all(proxy.to_string());
-        }
         if let Some(proxy) = http_proxy {
             builder = builder.http(proxy.to_string());
         }
@@ -344,6 +379,8 @@ impl WebSocketProxyConfig {
             matcher: builder.build(),
             tls_config: websocket_tls_config(),
             cache_policy: crate::config::codex_cache_policy(),
+            #[cfg(test)]
+            test_connect_gate: None,
         }
     }
 
@@ -352,6 +389,20 @@ impl WebSocketProxyConfig {
         let mut config = Self::new(None, None, None, None);
         config.scope = 0;
         config
+    }
+
+    #[cfg(test)]
+    pub(super) fn use_isolated_connect_gate(&mut self) {
+        self.test_connect_gate = Some(WebSocketConnectGate::new(WEBSOCKET_CONNECT_START_SPACING));
+    }
+
+    #[cfg(test)]
+    pub(super) async fn begin_test_connect_window(&self) {
+        let gate = self
+            .test_connect_gate
+            .as_ref()
+            .expect("isolated connect gate");
+        *gate.last_start.lock().await = Some(tokio::time::Instant::now());
     }
 
     pub(super) fn uses_proxy_for(&self, websocket_url: &str) -> bool {
@@ -554,7 +605,7 @@ impl PoolEntry {
 
 static NEXT_SOCKET_ID: AtomicU64 = AtomicU64::new(0);
 static POOL_ACTIVITY_SEQUENCE: AtomicU64 = AtomicU64::new(1);
-static WS_POOL: once_cell::sync::Lazy<Mutex<HashMap<ConversationIdentity, Arc<PoolEntry>>>> =
+static WS_POOL: once_cell::sync::Lazy<Mutex<HashMap<ContinuationOwner, Arc<PoolEntry>>>> =
     once_cell::sync::Lazy::new(|| Mutex::new(HashMap::new()));
 #[cfg(test)]
 static WS_POOL_TEST_LOCK: AsyncMutex<()> = AsyncMutex::const_new(());
@@ -598,7 +649,7 @@ pub(crate) async fn lock_codex_websocket_pool_for_tests() -> tokio::sync::MutexG
 }
 
 #[cfg(test)]
-pub(crate) fn pooled_socket_id_for_tests(owner: &ConversationIdentity) -> Option<u64> {
+pub(crate) fn pooled_socket_id_for_tests(owner: &ContinuationOwner) -> Option<u64> {
     WS_POOL
         .lock()
         .unwrap()
@@ -606,7 +657,15 @@ pub(crate) fn pooled_socket_id_for_tests(owner: &ConversationIdentity) -> Option
         .map(|entry| entry.socket_id)
 }
 
+/// Invalidate the pooled WebSocket for the given header identity.
+///
+/// # Panics
+/// Panics if the WebSocket pool lock is poisoned.
 pub fn invalidate_codex_websocket_pool_owner(owner: &ConversationIdentity) {
+    invalidate_pool_for_owner(&ContinuationOwner::from(owner));
+}
+
+pub(super) fn invalidate_pool_for_owner(owner: &ContinuationOwner) {
     let mut guard = WS_POOL.lock().unwrap();
     guard.remove(owner);
 }
@@ -614,30 +673,27 @@ pub fn invalidate_codex_websocket_pool_owner(owner: &ConversationIdentity) {
 #[deprecated(note = "use typed conversation ownership internally")]
 pub fn invalidate_codex_websocket_pool_key(session_id: &str) {
     let mut guard = WS_POOL.lock().unwrap();
-    guard.retain(|owner, _| match owner {
-        ConversationIdentity::Main(owner_session_id)
-        | ConversationIdentity::Agent(owner_session_id, _) => owner_session_id != session_id,
-    });
+    guard.retain(|owner, _| owner.session_id() != session_id);
 }
 
 pub(crate) fn invalidate_codex_websocket_pool_turn_for_owner(
-    owner: &ConversationIdentity,
+    owner: &ContinuationOwner,
     turn_id: Option<u64>,
 ) {
     let reservation = ContinuationReservation::for_owner_turn(Some(owner), turn_id);
     super::continuation::with_current_turn_for_owner(&reservation, || {
-        invalidate_codex_websocket_pool_owner(owner)
+        invalidate_pool_for_owner(owner)
     });
 }
 
 #[deprecated(note = "use typed conversation ownership internally")]
 pub fn invalidate_codex_websocket_pool_turn(session_id: &str, turn_id: Option<u64>) {
-    let owner = ConversationIdentity::Main(session_id.to_owned());
+    let owner = ContinuationOwner::Main(session_id.to_owned());
     invalidate_codex_websocket_pool_turn_for_owner(&owner, turn_id);
 }
 
 #[cfg(test)]
-fn invalidate_pool_entry(owner: &ConversationIdentity, entry: &Arc<PoolEntry>) {
+fn invalidate_pool_entry(owner: &ContinuationOwner, entry: &Arc<PoolEntry>) {
     let mut guard = WS_POOL.lock().unwrap();
     if guard
         .get(owner)
@@ -648,19 +704,19 @@ fn invalidate_pool_entry(owner: &ConversationIdentity, entry: &Arc<PoolEntry>) {
 }
 
 #[cfg(test)]
-fn invalidate_pool_owner(owner: Option<&ConversationIdentity>, entry: Option<&Arc<PoolEntry>>) {
+fn invalidate_pool_owner(owner: Option<&ContinuationOwner>, entry: Option<&Arc<PoolEntry>>) {
     let Some(owner) = owner else {
         return;
     };
     match entry {
         Some(entry) => invalidate_pool_entry(owner, entry),
-        None => invalidate_codex_websocket_pool_owner(owner),
+        None => invalidate_pool_for_owner(owner),
     }
 }
 
 fn reservation_pool_owner(
     reservation: Option<&ContinuationReservation>,
-) -> Option<&ConversationIdentity> {
+) -> Option<&ContinuationOwner> {
     let reservation = reservation?;
     if !reservation.pool_enabled() {
         return None;
@@ -717,8 +773,8 @@ fn take_pool_entry_for_request(
                 .as_ref()
                 .is_none_or(|entry| Some(entry.socket_id) != expected_socket_id))
     {
-        if let (Some(owner), Some(entry)) = (pool_owner, pooled.as_ref()) {
-            pool_insert_if_vacant_or_same(owner.clone(), entry.clone());
+        if let (Some(owner), Some(entry)) = (pool_owner, pooled) {
+            pool_insert_if_vacant_or_same(owner.clone(), entry);
         }
         return Err(continuation_socket_missing_error());
     }
@@ -740,7 +796,7 @@ fn pool_insert_for_turn(reservation: &ContinuationReservation, entry: Arc<PoolEn
 }
 
 #[cfg(test)]
-fn pool_remove_entry(owner: &ConversationIdentity, entry: &Arc<PoolEntry>) {
+fn pool_remove_entry(owner: &ContinuationOwner, entry: &Arc<PoolEntry>) {
     invalidate_pool_entry(owner, entry);
 }
 
@@ -767,7 +823,7 @@ pub(super) fn invalidate_codex_websocket_pool_socket(
     drop(removed);
 }
 
-fn pool_insert_if_vacant_or_same(owner: ConversationIdentity, entry: Arc<PoolEntry>) -> bool {
+fn pool_insert_if_vacant_or_same(owner: ContinuationOwner, entry: Arc<PoolEntry>) -> bool {
     let policy = crate::config::codex_cache_policy();
     let now = tokio::time::Instant::now();
     entry.touch();
@@ -790,7 +846,7 @@ fn pool_insert_if_vacant_or_same(owner: ConversationIdentity, entry: Arc<PoolEnt
 }
 
 #[cfg(test)]
-fn pool_insert(owner: ConversationIdentity, entry: Arc<PoolEntry>) {
+fn pool_insert(owner: ContinuationOwner, entry: Arc<PoolEntry>) {
     pool_insert_if_vacant_or_same(owner, entry);
 }
 
@@ -809,7 +865,7 @@ fn cleanup_pool_with_policy(policy: crate::config::CodexCachePolicy) {
 }
 
 fn maintain_pool_at(
-    pool: &mut HashMap<ConversationIdentity, Arc<PoolEntry>>,
+    pool: &mut HashMap<ContinuationOwner, Arc<PoolEntry>>,
     policy: crate::config::CodexCachePolicy,
     now: tokio::time::Instant,
 ) -> Vec<Arc<PoolEntry>> {
@@ -864,15 +920,32 @@ impl WebSocketConnectGate {
         }
     }
 
-    async fn wait_to_start(&self, before_start: impl std::future::Future<Output = ()>) {
-        let mut last_start = self.last_start.lock().await;
-        if !self.start_spacing.is_zero()
-            && let Some(previous) = *last_start
-        {
-            tokio::time::sleep_until(previous + self.start_spacing).await;
+    fn next_start(&self, last: Option<tokio::time::Instant>) -> Option<tokio::time::Instant> {
+        if self.start_spacing.is_zero() {
+            None
+        } else {
+            last.map(|previous| previous + self.start_spacing)
         }
-        before_start.await;
-        *last_start = Some(tokio::time::Instant::now());
+    }
+
+    async fn wait_for_window(&self) {
+        loop {
+            let next = self.next_start(*self.last_start.lock().await);
+            let Some(next) = next.filter(|&next| next > tokio::time::Instant::now()) else {
+                return;
+            };
+            tokio::time::sleep_until(next).await;
+        }
+    }
+
+    async fn try_start(&self) -> bool {
+        let mut last_start = self.last_start.lock().await;
+        let now = tokio::time::Instant::now();
+        if self.next_start(*last_start).is_some_and(|next| next > now) {
+            return false;
+        }
+        *last_start = Some(now);
+        true
     }
 }
 
@@ -1055,19 +1128,22 @@ pub(super) async fn codex_websocket_request(
         reservation,
     )
     .await?;
-    collect_codex_websocket_response(events, traffic, started_at).await
+    collect_codex_websocket_response(events, traffic, started_at, &mut false).await
 }
 
 pub(super) async fn collect_codex_websocket_response(
     mut events: CodexWebSocketEventStream,
     traffic: Option<&TrafficCapture>,
     started_at: Instant,
+    semantic_committed: &mut bool,
 ) -> Result<OwnerAwareCodexResponse, CodexError> {
     let mut sse_body = Vec::new();
     let mut status = 200;
     let mut completed = false;
+    let mut output_guard = BufferedOutputGuard::default();
     while let Some(item) = events.recv().await {
         let payload = item?;
+        *semantic_committed = *semantic_committed || output_guard.commits_output(&payload);
         sse_body.extend_from_slice(&encode_sse(&payload.to_string()));
         if is_terminal_event(&payload) {
             status = event_error_status(&payload).unwrap_or(200);
@@ -1145,8 +1221,34 @@ where
     })
 }
 
+/// Prepares the headers for one new Upgrade, not for checking out an existing lease.
+pub(super) trait UpgradeHeaders {
+    fn current_headers(
+        &mut self,
+    ) -> impl std::future::Future<Output = Result<HeaderMap, CodexError>> + Send;
+}
+
+#[cfg(test)]
+impl<F, Fut> UpgradeHeaders for F
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<HeaderMap, CodexError>> + Send,
+{
+    fn current_headers(
+        &mut self,
+    ) -> impl std::future::Future<Output = Result<HeaderMap, CodexError>> + Send {
+        self()
+    }
+}
+
+#[cfg(test)]
+fn fixed_upgrade_headers(headers: &HeaderMap) -> impl UpgradeHeaders {
+    move || async move { Ok(headers.clone()) }
+}
+
 pub(super) struct ReadyWebSocket {
     ws_url: String,
+    headers: HeaderMap,
     entry: Arc<PoolEntry>,
     used_pooled: bool,
     reservation: Option<ContinuationReservation>,
@@ -1166,6 +1268,7 @@ pub(super) async fn prepare_codex_websocket(
     reservation: Option<&ContinuationReservation>,
     connect_timeout_ms: u64,
     idle_timeout_ms: u64,
+    upgrade_headers: impl UpgradeHeaders,
 ) -> Result<ReadyWebSocket, CodexError> {
     let mut diagnostics = WsDiagnostics::new(req_id, headers, reservation);
     diagnostics.logger.info("websocket_attempt_start", None);
@@ -1181,23 +1284,29 @@ pub(super) async fn prepare_codex_websocket(
     let pooled = take_pool_entry_for_request(reservation, &compatibility)
         .inspect_err(|error| diagnostics.failure("pool_checkout", &error.message))?;
     let used_pooled = pooled.is_some();
-    let entry = if let Some(entry) = pooled {
-        entry
+    let (entry, headers) = if let Some(entry) = pooled {
+        (entry, headers.clone())
     } else {
-        let stream = connect_with_timeout(
+        let (stream, headers) = connect_with_timeout(
             websocket_client,
             proxy_config,
             &ws_url,
-            headers,
             connect_timeout_ms,
+            upgrade_headers,
         )
         .await
         .inspect_err(|error| diagnostics.failure("connect", &error.message))?;
-        Arc::new(PoolEntry::with_compatibility(stream, Some(compatibility)))
+        let compatibility =
+            PoolCompatibility::capture(proxy_config, &ws_url, &headers, reservation);
+        (
+            Arc::new(PoolEntry::with_compatibility(stream, Some(compatibility))),
+            headers,
+        )
     };
     diagnostics.ready(&entry, used_pooled);
     Ok(ReadyWebSocket {
         ws_url,
+        headers,
         entry,
         used_pooled,
         reservation: reservation.cloned(),
@@ -1217,6 +1326,7 @@ pub(super) async fn codex_websocket_responses_stream(
     ctx: &RequestContext,
     reservation: Option<&ContinuationReservation>,
     idle_timeout_ms: u64,
+    upgrade_headers: impl UpgradeHeaders,
 ) -> Result<CodexWebSocketEventStream, CodexError> {
     let mut ready = prepare_codex_websocket(
         websocket_client,
@@ -1228,6 +1338,7 @@ pub(super) async fn codex_websocket_responses_stream(
         reservation,
         WEBSOCKET_CONNECT_TIMEOUT_MS,
         idle_timeout_ms,
+        upgrade_headers,
     )
     .await?;
     // Checkout and origin-affinity checks happen before allocating the selected wire input.
@@ -1244,7 +1355,6 @@ pub(super) async fn codex_websocket_responses_stream(
         ready,
         &wire,
         json,
-        headers,
         reservation,
     ))
 }
@@ -1253,7 +1363,6 @@ pub(super) fn start_codex_websocket_events(
     mut ready: ReadyWebSocket,
     body_value: &serde_json::Value,
     body_json: String,
-    headers: &HeaderMap,
     reservation: Option<&ContinuationReservation>,
 ) -> CodexWebSocketEventStream {
     ready.diagnostics.model(body_value);
@@ -1272,7 +1381,7 @@ pub(super) fn start_codex_websocket_events(
             &serde_json::json!({
                 "provider": "codex",
                 "transport": "websocket",
-                "headers": headers_to_json(headers),
+                "headers": headers_to_json(&ready.headers),
                 "size": summarize_json_request_size(body_value, &body_json),
             }),
         );
@@ -1330,13 +1439,13 @@ pub(super) async fn codex_websocket_event_stream(
         reservation,
         connect_timeout_ms,
         idle_timeout_ms,
+        fixed_upgrade_headers(headers),
     )
     .await?;
     Ok(start_codex_websocket_events(
         ready,
         body_value,
         body_json,
-        headers,
         reservation,
     ))
 }
@@ -1353,13 +1462,100 @@ fn continuation_socket_missing_error() -> CodexError {
 }
 
 fn missing_terminal_error() -> CodexError {
+    missing_terminal_error_with_close(None)
+}
+
+fn missing_terminal_error_with_close(close: Option<&CloseFrame<'_>>) -> CodexError {
+    let mut message = "WebSocket connection closed before terminal Codex response event".to_owned();
+    if let Some(close) = close {
+        let reason = diagnostic_text(close.reason.trim());
+        let code = u16::from(close.code);
+        if reason.is_empty() {
+            message.push_str(&format!(" (code {code})"));
+        } else {
+            message.push_str(&format!(" (code {code}: {reason})"));
+        }
+    }
     CodexError {
         status: 0,
-        message: "WebSocket connection closed before terminal Codex response event".to_string(),
+        message,
         detail: Some(WEBSOCKET_MISSING_TERMINAL_DETAIL.to_string()),
         retry_after: None,
         usage_limit: None,
         origin: CodexErrorOrigin::WebSocket,
+    }
+}
+
+fn now_unix_seconds() -> Option<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|time| time.as_secs())
+}
+
+enum PrematureReadEnd<'a> {
+    Close(Option<CloseFrame<'a>>),
+    Eof,
+    Error(tokio_tungstenite::tungstenite::Error),
+}
+
+impl PrematureReadEnd<'_> {
+    fn finish(
+        self,
+        quota: Option<super::events::CodexUsageLimit>,
+        diagnostics: &WsDiagnostics,
+    ) -> CodexError {
+        use tokio_tungstenite::tungstenite::{Error, error::ProtocolError};
+
+        let eligible_for_quota = match &self {
+            Self::Close(close) => {
+                diagnostics.close(close.as_ref());
+                true
+            }
+            Self::Eof => {
+                diagnostics.eof();
+                true
+            }
+            Self::Error(error) => {
+                diagnostics.failure("response_read", &error.to_string());
+                match error {
+                    Error::ConnectionClosed
+                    | Error::Protocol(ProtocolError::ResetWithoutClosingHandshake) => true,
+                    Error::Io(io) => matches!(
+                        io.kind(),
+                        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::UnexpectedEof
+                    ),
+                    _ => false,
+                }
+            }
+        };
+        if eligible_for_quota
+            && let Some(limit) = quota
+            && let Some((reset, now)) = limit.resets_at.zip(now_unix_seconds())
+            && reset > now
+        {
+            return super::client::codex_usage_limit_error(limit, CodexErrorOrigin::WebSocket);
+        }
+        match self {
+            Self::Close(close) => missing_terminal_error_with_close(close.as_ref()),
+            Self::Eof => missing_terminal_error(),
+            Self::Error(Error::Io(io))
+                if matches!(
+                    io.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::UnexpectedEof
+                ) =>
+            {
+                missing_terminal_error()
+            }
+            Self::Error(error) => CodexError {
+                status: 0,
+                message: format!("WebSocket stream error: {error}"),
+                detail: None,
+                retry_after: None,
+                usage_limit: None,
+                origin: CodexErrorOrigin::WebSocket,
+            },
+        }
     }
 }
 
@@ -1607,7 +1803,7 @@ fn reqwest_handshake_error(error: reqwest::Error) -> CodexError {
     let message = if proxy_auth_required {
         "WebSocket proxy authentication failed"
     } else if proxy_tunnel_rejected {
-        "WebSocket proxy tunnel was rejected"
+        WEBSOCKET_PROXY_TUNNEL_REJECTED_MESSAGE
     } else if error.is_timeout() {
         "WebSocket upgrade request timed out"
     } else if error.is_connect() {
@@ -1709,7 +1905,7 @@ fn tunnel_error(status: u16, retry_after: Option<String>) -> CodexError {
         message: if proxy_auth_required {
             "WebSocket proxy authentication failed".to_string()
         } else {
-            "WebSocket proxy tunnel was rejected".to_string()
+            WEBSOCKET_PROXY_TUNNEL_REJECTED_MESSAGE.to_string()
         },
         detail: if proxy_auth_required {
             Some(GENERIC_HANDSHAKE_ERROR_DETAIL.to_string())
@@ -1720,6 +1916,14 @@ fn tunnel_error(status: u16, retry_after: Option<String>) -> CodexError {
         usage_limit: None,
         origin: CodexErrorOrigin::WebSocketHandshake,
     }
+}
+
+pub(super) fn is_proxy_tunnel_refusal(error: &CodexError) -> bool {
+    // The detail alone may come from an origin Upgrade response body. The
+    // message is generated locally and distinguishes a CONNECT refusal.
+    error.origin == CodexErrorOrigin::WebSocketHandshake
+        && error.message == WEBSOCKET_PROXY_TUNNEL_REJECTED_MESSAGE
+        && error.detail.as_deref() == Some(WEBSOCKET_PROXY_TUNNEL_REJECTED_DETAIL)
 }
 
 fn invalid_tunnel_response(message: &str) -> CodexError {
@@ -1740,27 +1944,86 @@ fn connect_response_header_end(response: &[u8]) -> Option<usize> {
         .map(|position| position + 4)
 }
 
+fn is_retryable_connect_status_prefix(response: &[u8]) -> bool {
+    // A terminated line is not a pre-status interruption, even if it is
+    // malformed (bare LF) or the remaining headers never arrived.
+    if response.contains(&b'\n') {
+        return false;
+    }
+    let mut parts = response
+        .trim_ascii_start()
+        .splitn(2, u8::is_ascii_whitespace);
+    let version = parts.next().unwrap_or_default();
+    let Some(rest) = parts.next() else {
+        return CONNECT_HTTP_VERSIONS
+            .iter()
+            .any(|allowed| allowed.starts_with(version));
+    };
+    if !CONNECT_HTTP_VERSIONS.contains(&version) {
+        return false;
+    }
+
+    let mut parts = rest.trim_ascii_start().splitn(2, u8::is_ascii_whitespace);
+    let code = parts.next().unwrap_or_default();
+    if !code.iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    match (code, parts.next()) {
+        // Unlike a partial code, a complete rejection code is conclusive
+        // without CRLF. Informational and success codes still need a head.
+        ([b'1' | b'2', _, _], reason) => reason.is_none_or(|reason| {
+            match std::str::from_utf8(reason) {
+                Ok(_) => true,
+                // The reason phrase may end midway through a UTF-8 character.
+                Err(error) => error.error_len().is_none(),
+            }
+        }),
+        ([] | [_] | [_, _], None) => true,
+        _ => false,
+    }
+}
+
+fn parse_connect_status_line(line: &[u8]) -> Option<u16> {
+    let mut parts = std::str::from_utf8(line).ok()?.split_ascii_whitespace();
+    let version = parts.next()?;
+    let status = parts.next()?;
+    if !CONNECT_HTTP_VERSIONS.contains(&version.as_bytes())
+        || status.len() != 3
+        || !status.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    status.parse().ok()
+}
+
+fn observed_connect_refusal(response: &[u8]) -> Option<u16> {
+    let (line, complete) = if let Some(line_feed) = response.iter().position(|byte| *byte == b'\n')
+    {
+        (response[..line_feed].strip_suffix(b"\r")?, true)
+    } else {
+        (response, false)
+    };
+    let line = line.trim_ascii_start();
+    let separator = line.iter().position(u8::is_ascii_whitespace)?;
+    let status_and_rest = line[separator..].trim_ascii_start();
+    let rest = status_and_rest.get(3..)?;
+    // An unfinished line needs a space or tab to confirm the token boundary.
+    match rest.first() {
+        Some(b' ' | b'\t') => {}
+        boundary if complete && boundary.is_none_or(u8::is_ascii_whitespace) => {}
+        _ => return None,
+    }
+    // The reason phrase can contain obs-text; only validate the ASCII status prefix.
+    parse_connect_status_line(&line[..line.len() - rest.len()]).filter(|status| *status >= 300)
+}
+
 fn parse_connect_response_head(response: &[u8]) -> Result<(u16, Option<String>), CodexError> {
     let status_line_end = response
         .windows(2)
         .position(|window| window == b"\r\n")
         .ok_or_else(|| invalid_tunnel_response("WebSocket proxy returned an invalid response"))?;
-    let status_line = std::str::from_utf8(&response[..status_line_end])
-        .map_err(|_| invalid_tunnel_response("WebSocket proxy returned an invalid response"))?;
-    let mut parts = status_line.split_ascii_whitespace();
-    let version = parts.next().unwrap_or_default();
-    let status = parts.next().unwrap_or_default();
-    if !matches!(version, "HTTP/1.0" | "HTTP/1.1")
-        || status.len() != 3
-        || !status.bytes().all(|byte| byte.is_ascii_digit())
-    {
-        return Err(invalid_tunnel_response(
-            "WebSocket proxy returned an invalid response",
-        ));
-    }
-    let status = status
-        .parse::<u16>()
-        .map_err(|_| invalid_tunnel_response("WebSocket proxy returned an invalid response"))?;
+    let status = parse_connect_status_line(&response[..status_line_end])
+        .ok_or_else(|| invalid_tunnel_response("WebSocket proxy returned an invalid response"))?;
     let retry_after = response[status_line_end + 2..]
         .split(|byte| *byte == b'\n')
         .find_map(|line| {
@@ -1781,6 +2044,7 @@ async fn establish_connect_tunnel(
     mut stream: BoxedWebSocketIo,
     authority: &str,
     basic_auth: Option<&http::HeaderValue>,
+    proxy_refusal_status: &OnceLock<u16>,
 ) -> Result<BoxedWebSocketIo, CodexError> {
     let mut request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n").into_bytes();
     if let Some(auth) = basic_auth {
@@ -1799,10 +2063,12 @@ async fn establish_connect_tunnel(
     })?;
 
     let mut response = Vec::new();
+    let mut saw_informational = false;
     loop {
         if let Some(header_end) = connect_response_header_end(&response) {
             let (status, retry_after) = parse_connect_response_head(&response[..header_end])?;
             if (100..200).contains(&status) {
+                saw_informational = true;
                 response.drain(..header_end);
                 continue;
             }
@@ -1821,19 +2087,37 @@ async fn establish_connect_tunnel(
                 "WebSocket proxy response headers were too large",
             ));
         }
+        // A deadline cancels this future while it is waiting for more bytes.
+        // Preserve the known status, but never trust a partial header block.
+        if proxy_refusal_status.get().is_none()
+            && let Some(status) = observed_connect_refusal(&response)
+        {
+            let _ = proxy_refusal_status.set(status);
+        }
         let remaining = MAX_CONNECT_RESPONSE_HEADER_BYTES - response.len();
         let mut buffer = [0_u8; 1024];
         let capacity = remaining.min(buffer.len());
-        let read = stream
-            .read(&mut buffer[..capacity])
-            .await
-            .map_err(|_| invalid_tunnel_response("WebSocket proxy response could not be read"))?;
-        if read == 0 {
-            return Err(invalid_tunnel_response(
-                "WebSocket proxy closed the tunnel response early",
-            ));
+        let (message, interrupted) = match stream.read(&mut buffer[..capacity]).await {
+            Ok(0) => ("WebSocket proxy closed the tunnel response early", true),
+            Ok(read) => {
+                response.extend_from_slice(&buffer[..read]);
+                continue;
+            }
+            Err(error) => (
+                "WebSocket proxy response could not be read",
+                matches!(
+                    error.kind(),
+                    ErrorKind::ConnectionReset | ErrorKind::UnexpectedEof
+                ),
+            ),
+        };
+        if interrupted && !saw_informational && is_retryable_connect_status_prefix(&response) {
+            return Err(CodexError {
+                detail: Some(WEBSOCKET_PROXY_TUNNEL_INTERRUPTED_DETAIL.to_string()),
+                ..websocket_protocol_error(message)
+            });
         }
-        response.extend_from_slice(&buffer[..read]);
+        return Err(invalid_tunnel_response(message));
     }
 }
 
@@ -1964,14 +2248,20 @@ async fn connect_via_http_proxy_tunnel(
     route: WebSocketProxyRoute,
     url: &str,
     headers: &HeaderMap,
+    proxy_refusal_status: &OnceLock<u16>,
 ) -> Result<CodexWebSocketStream, ConnectAttemptError> {
     let (host, authority) = websocket_destination(url).map_err(ConnectAttemptError::Origin)?;
     let stream = connect_to_http_proxy(&route, proxy_config.tls_config.clone())
         .await
         .map_err(ConnectAttemptError::ProxyTunnel)?;
-    let stream = establish_connect_tunnel(stream, &authority, route.basic_auth.as_ref())
-        .await
-        .map_err(ConnectAttemptError::ProxyTunnel)?;
+    let stream = establish_connect_tunnel(
+        stream,
+        &authority,
+        route.basic_auth.as_ref(),
+        proxy_refusal_status,
+    )
+    .await
+    .map_err(ConnectAttemptError::ProxyTunnel)?;
     let stream = tls_connect(
         stream,
         &host,
@@ -2071,12 +2361,13 @@ async fn connect_once(
     proxy_config: &WebSocketProxyConfig,
     url: &str,
     headers: &HeaderMap,
+    proxy_refusal_status: &OnceLock<u16>,
 ) -> Result<CodexWebSocketStream, ConnectAttemptError> {
     if let Some(route) = proxy_config
         .http_connect_route(url)
         .map_err(ConnectAttemptError::Origin)?
     {
-        connect_via_http_proxy_tunnel(proxy_config, route, url, headers).await
+        connect_via_http_proxy_tunnel(proxy_config, route, url, headers, proxy_refusal_status).await
     } else {
         connect_via_http_upgrade(websocket_client, url, headers)
             .await
@@ -2091,28 +2382,42 @@ fn connect_timeout_error(connect_timeout: Duration) -> CodexError {
     ))
 }
 
-async fn connect_with_policy<T, P, PFut, F, Fut>(
+async fn connect_with_policy<T, F, Fut>(
     gate: &WebSocketConnectGate,
     connect_timeout: Duration,
     forbidden_cooldown: Duration,
-    mut before_start: P,
+    mut before_start: impl FnMut(),
+    mut upgrade_headers: impl UpgradeHeaders,
     mut connect: F,
 ) -> Result<T, CodexError>
 where
-    P: FnMut() -> PFut,
-    PFut: std::future::Future<Output = ()>,
-    F: FnMut() -> Fut,
+    F: FnMut(HeaderMap, Arc<OnceLock<u16>>) -> Fut,
     Fut: std::future::Future<Output = Result<T, ConnectAttemptError>>,
 {
     for attempt in 0..=1 {
-        gate.wait_to_start(before_start()).await;
-        let result = tokio::time::timeout(connect_timeout, connect())
-            .await
-            .unwrap_or_else(|_| {
-                Err(ConnectAttemptError::Origin(connect_timeout_error(
-                    connect_timeout,
-                )))
-            });
+        gate.wait_for_window().await;
+        before_start();
+        let headers = loop {
+            let headers = upgrade_headers.current_headers().await?;
+            if gate.try_start().await {
+                break headers;
+            }
+            // Another Upgrade started during preflight. Wait for its window,
+            // then check auth again instead of sending a queued snapshot.
+            gate.wait_for_window().await;
+        };
+        let proxy_refusal_status = Arc::new(OnceLock::new());
+        let result = tokio::time::timeout(
+            connect_timeout,
+            connect(headers, Arc::clone(&proxy_refusal_status)),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(match proxy_refusal_status.get() {
+                Some(&status) => ConnectAttemptError::ProxyTunnel(tunnel_error(status, None)),
+                None => ConnectAttemptError::Origin(connect_timeout_error(connect_timeout)),
+            })
+        });
         if result
             .as_ref()
             .is_err_and(ConnectAttemptError::is_origin_forbidden)
@@ -2130,20 +2435,33 @@ async fn connect_with_timeout(
     websocket_client: &reqwest::Client,
     proxy_config: &WebSocketProxyConfig,
     url: &str,
-    headers: &HeaderMap,
     connect_timeout_ms: u64,
-) -> Result<CodexWebSocketStream, CodexError> {
+    upgrade_headers: impl UpgradeHeaders,
+) -> Result<(CodexWebSocketStream, HeaderMap), CodexError> {
     let gate = if ZERO_WEBSOCKET_CONNECT_DELAY_FOR_TESTS.load(Ordering::SeqCst) {
         &*FAST_TEST_WS_CONNECT_GATE
     } else {
         &*WS_CONNECT_GATE
     };
+    #[cfg(test)]
+    let gate = proxy_config.test_connect_gate.as_ref().unwrap_or(gate);
     connect_with_policy(
         gate,
         Duration::from_millis(connect_timeout_ms),
         WEBSOCKET_CONNECT_FORBIDDEN_COOLDOWN,
-        || async { cleanup_pool_with_policy(proxy_config.cache_policy) },
-        || connect_once(websocket_client, proxy_config, url, headers),
+        || cleanup_pool_with_policy(proxy_config.cache_policy),
+        upgrade_headers,
+        |headers, proxy_refusal_status| async move {
+            let stream = connect_once(
+                websocket_client,
+                proxy_config,
+                url,
+                &headers,
+                &proxy_refusal_status,
+            )
+            .await?;
+            Ok((stream, headers))
+        },
     )
     .await
 }
@@ -2261,12 +2579,16 @@ impl WsDiagnostics {
         }
         if let Some(owner) = reservation.and_then(ContinuationReservation::owner) {
             match owner {
-                ConversationIdentity::Main(session) => {
+                ContinuationOwner::Main(session) => {
                     fields.insert("sessionId".into(), diagnostic_text(session).into());
                 }
-                ConversationIdentity::Agent(session, agent) => {
+                ContinuationOwner::Agent(session, agent) => {
                     fields.insert("sessionId".into(), diagnostic_text(session).into());
                     fields.insert("agentId".into(), diagnostic_text(agent).into());
+                }
+                ContinuationOwner::Fork(session, label) => {
+                    fields.insert("sessionId".into(), diagnostic_text(session).into());
+                    fields.insert("backgroundFork".into(), (*label).into());
                 }
             }
         }
@@ -2461,7 +2783,7 @@ impl WsDiagnostics {
 async fn collect_ws_events<S>(
     ws: &mut WebSocketStream<S>,
     idle_timeout_ms: u64,
-    pool_owner: Option<&ConversationIdentity>,
+    pool_owner: Option<&ContinuationOwner>,
     pool_entry: Option<&Arc<PoolEntry>>,
     traffic: Option<&TrafficCapture>,
     diagnostics: Option<&mut WsDiagnostics>,
@@ -2493,7 +2815,7 @@ where
 async fn collect_ws_events_with_keepalive_interval<S>(
     ws: &mut WebSocketStream<S>,
     idle_timeout_ms: u64,
-    pool_owner: Option<&ConversationIdentity>,
+    pool_owner: Option<&ContinuationOwner>,
     pool_entry: Option<&Arc<PoolEntry>>,
     traffic: Option<&TrafficCapture>,
     keepalive_interval: Duration,
@@ -2583,6 +2905,8 @@ where
     let mut status = 200u16;
     let mut reusable = false;
     let mut terminal_item = None;
+    // Never use the process-wide quota cache or reuse evidence across socket turns.
+    let mut quota_at_close = None;
 
     loop {
         let response_deadline_started = if response_started {
@@ -2658,7 +2982,7 @@ where
             },
         };
 
-        match frame {
+        let disconnect = match frame {
             Some(Ok(Message::Text(text))) => {
                 let parsed: serde_json::Value = match serde_json::from_str(&text) {
                     Ok(value) => value,
@@ -2680,6 +3004,10 @@ where
 
                 if handle_connection_metadata(&parsed) && parsed["type"] != "codex.rate_limits" {
                     continue;
+                }
+                if parsed["type"] == "codex.rate_limits" {
+                    quota_at_close = now_unix_seconds()
+                        .and_then(|now| super::events::quota_close_snapshot(&parsed, now));
                 }
                 diagnostics.event(&parsed);
 
@@ -2716,6 +3044,7 @@ where
                     diagnostics.failure("downstream_delivery", "consumer stalled or closed");
                     break;
                 }
+                continue;
             }
             Some(Ok(Message::Binary(_))) => {
                 diagnostics.failure("response_read", "binary frames not supported");
@@ -2740,33 +3069,31 @@ where
                     terminal_item = Some(Err(pong_write_error()));
                     break;
                 }
+                continue;
             }
-            Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => {}
-            Some(Ok(Message::Close(close))) => {
-                diagnostics.close(close.as_ref());
-                terminal_item = Some(Err(missing_terminal_error()));
-                break;
-            }
-            None => {
-                diagnostics.eof();
-                terminal_item = Some(Err(missing_terminal_error()));
-                break;
-            }
-            Some(Err(error)) => {
-                diagnostics.failure("response_read", &error.to_string());
-                terminal_item = Some(Err(CodexError {
-                    status: 0,
-                    message: format!("WebSocket stream error: {error}"),
-                    detail: None,
-                    retry_after: None,
-                    usage_limit: None,
-                    origin: CodexErrorOrigin::WebSocket,
-                }));
-                break;
-            }
-        }
+            Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => continue,
+            Some(Ok(Message::Close(close))) => PrematureReadEnd::Close(close),
+            None => PrematureReadEnd::Eof,
+            Some(Err(error)) => PrematureReadEnd::Error(error),
+        };
+        terminal_item = Some(Err(disconnect.finish(quota_at_close, diagnostics)));
+        break;
     }
 
+    if let Some(Err(error)) = terminal_item.as_ref()
+        && let Some(limit) = error.usage_limit.as_ref()
+    {
+        status = error.status;
+        let mut fields = diagnostics.fields();
+        fields.insert("resetAt".into(), serde_json::json!(limit.resets_at));
+        fields.insert(
+            "window".into(),
+            serde_json::json!(limit.window.map(|window| window.claim())),
+        );
+        diagnostics
+            .logger
+            .info("websocket_quota_close", Some(fields));
+    }
     if let Some(tc) = traffic {
         // Individual events are captured above. Buffered collection alone keeps
         // a complete SSE body; live capture intentionally omits that raw mirror.
@@ -2830,8 +3157,11 @@ mod tests {
         ]))
     }
 
-    fn diagnostic_records(path: &std::path::Path) -> Vec<serde_json::Value> {
-        assert!(crate::logging::flush_diagnostics(Duration::from_secs(2)));
+    fn diagnostic_records(
+        writer: &crate::logging::writer::FixtureWriter,
+        path: &std::path::Path,
+    ) -> Vec<serde_json::Value> {
+        writer.flush();
         std::fs::read_to_string(path)
             .unwrap_or_default()
             .lines()
@@ -2871,6 +3201,8 @@ mod tests {
                 "failed",
             ),
         ] {
+            let writer = crate::logging::writer::FixtureWriter::new();
+            let _scope = writer.enter();
             let temp = tempfile::tempdir().unwrap();
             let settings = diagnostics_settings(temp.path());
             let path = settings.clone().sync_scope(crate::logging::log_file);
@@ -2905,7 +3237,7 @@ mod tests {
                     );
                 })
                 .await;
-            let records = diagnostic_records(&path);
+            let records = diagnostic_records(&writer, &path);
             let first = records
                 .iter()
                 .find(|r| r["msg"] == "websocket_first_response")
@@ -2926,6 +3258,8 @@ mod tests {
 
     #[tokio::test]
     async fn websocket_ttft_phases_are_once_only_and_content_free() {
+        let writer = crate::logging::writer::FixtureWriter::new();
+        let _scope = writer.enter();
         let temp = tempfile::tempdir().unwrap();
         let settings = diagnostics_settings(temp.path());
         let path = settings.clone().sync_scope(crate::logging::log_file);
@@ -2948,7 +3282,7 @@ mod tests {
             }
             collect_ws_events(&mut client, 1_000, None, None, None, None).await.unwrap();
         }).await;
-        let logs = diagnostic_records(&path);
+        let logs = diagnostic_records(&writer, &path);
         let phases: Vec<_> = logs
             .iter()
             .filter(|r| r["msg"] == "websocket_phase")
@@ -2983,6 +3317,8 @@ mod tests {
 
     #[tokio::test]
     async fn websocket_ttft_missing_phases_remain_unknown() {
+        let writer = crate::logging::writer::FixtureWriter::new();
+        let _scope = writer.enter();
         let temp = tempfile::tempdir().unwrap();
         let settings = diagnostics_settings(temp.path());
         let path = settings.clone().sync_scope(crate::logging::log_file);
@@ -3001,7 +3337,7 @@ mod tests {
                     .unwrap();
             })
             .await;
-        let logs = diagnostic_records(&path);
+        let logs = diagnostic_records(&writer, &path);
         let terminal = logs
             .iter()
             .find(|r| r["msg"] == "websocket_terminal")
@@ -3021,6 +3357,8 @@ mod tests {
 
     #[tokio::test]
     async fn websocket_diagnostics_logs_first_and_terminal_without_delta_payloads() {
+        let writer = crate::logging::writer::FixtureWriter::new();
+        let _scope = writer.enter();
         let temp = tempfile::tempdir().unwrap();
         let settings = diagnostics_settings(temp.path());
         let path = settings.clone().sync_scope(crate::logging::log_file);
@@ -3049,7 +3387,7 @@ mod tests {
                     .unwrap();
             })
             .await;
-        let logs = diagnostic_records(&path);
+        let logs = diagnostic_records(&writer, &path);
         let logs: Vec<_> = logs
             .into_iter()
             .filter(|r| r["msg"] != "websocket_phase")
@@ -3073,6 +3411,8 @@ mod tests {
     #[tokio::test]
     async fn websocket_diagnostics_preserves_close_code_and_sanitizes_reason() {
         for live in [false, true] {
+            let writer = crate::logging::writer::FixtureWriter::new();
+            let _scope = writer.enter();
             let temp = tempfile::tempdir().unwrap();
             let settings = diagnostics_settings(temp.path());
             let path = settings.clone().sync_scope(crate::logging::log_file);
@@ -3094,7 +3434,7 @@ mod tests {
                     assert!(collect_ws_events(&mut client, 1_000, None, None, None, None).await.unwrap_err().detail.as_deref() == Some(WEBSOCKET_MISSING_TERMINAL_DETAIL));
                 }
             }).await;
-            let logs = diagnostic_records(&path);
+            let logs = diagnostic_records(&writer, &path);
             let close = logs
                 .iter()
                 .find(|log| log["msg"] == "websocket_close")
@@ -3105,9 +3445,125 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn quota_evidence_does_not_override_terminal_timeout_read_error_or_next_attempt() {
+        let quota = serde_json::json!({"type":"codex.rate_limits","rate_limits":{
+            "allowed":false,"limit_reached":true,"primary":{
+                "used_percent":100,"window_minutes":10080,"reset_at":4102444800_u64
+            }},"credits":{"has_credits":false,"unlimited":false,"balance":"0"}});
+        for (frame, detail) in [
+            (None, "response start timeout"),
+            (
+                Some(Message::Binary(vec![1])),
+                "binary frames not supported",
+            ),
+            (Some(Message::Close(None)), "usage limit"),
+        ] {
+            let (io, peer) = tokio::io::duplex(1024);
+            let mut client = WebSocketStream::from_raw_socket(io, Role::Client, None).await;
+            let mut peer = WebSocketStream::from_raw_socket(peer, Role::Server, None).await;
+            let (tx, rx) = mpsc::channel(16);
+            let (_stream, publisher) = CodexWebSocketEventStream::pending(rx);
+            peer.send(Message::Text(quota.to_string())).await.unwrap();
+            if let Some(frame) = frame {
+                peer.send(frame).await.unwrap();
+            }
+            let (reusable, terminal) =
+                stream_ws_events(&mut client, 1_000, None, &publisher.sender(tx), None).await;
+            assert!(!reusable);
+            let error = terminal.unwrap().unwrap_err();
+            assert!(error.message.contains(detail), "{error}");
+            assert_eq!(error.usage_limit.is_some(), detail == "usage limit");
+        }
+
+        for status in ["completed", "failed"] {
+            let (io, peer) = tokio::io::duplex(1024);
+            let mut client = WebSocketStream::from_raw_socket(io, Role::Client, None).await;
+            let mut peer = WebSocketStream::from_raw_socket(peer, Role::Server, None).await;
+            let (tx, rx) = mpsc::channel(16);
+            let (_stream, publisher) = CodexWebSocketEventStream::pending(rx);
+            let tx = publisher.sender(tx);
+            peer.send(Message::Text(quota.to_string())).await.unwrap();
+            let event = if status == "completed" {
+                serde_json::json!({"type":"response.completed","response":{"status":"completed"}})
+            } else {
+                serde_json::json!({"type":"response.failed","response":{
+                    "status":"failed","error":{"code":"server_is_overloaded","message":"ordinary upstream failure"}
+                }})
+            };
+            peer.send(Message::Text(event.to_string())).await.unwrap();
+            let (reusable, terminal) = stream_ws_events(&mut client, 1_000, None, &tx, None).await;
+            assert_eq!(terminal.unwrap().unwrap(), event);
+            assert_eq!(reusable, status == "completed");
+            if reusable {
+                peer.send(Message::Close(None)).await.unwrap();
+                let (reusable, terminal) =
+                    stream_ws_events(&mut client, 1_000, None, &tx, None).await;
+                assert!(!reusable);
+                let error = terminal.unwrap().unwrap_err();
+                assert_eq!(
+                    error.detail.as_deref(),
+                    Some(WEBSOCKET_MISSING_TERMINAL_DETAIL)
+                );
+                assert!(
+                    error.usage_limit.is_none(),
+                    "previous turn was not evidence"
+                );
+            }
+        }
+
+        let (io, peer) = tokio::io::duplex(1024);
+        let mut client = WebSocketStream::from_raw_socket(io, Role::Client, None).await;
+        let mut peer = WebSocketStream::from_raw_socket(peer, Role::Server, None).await;
+        let (tx, rx) = mpsc::channel(16);
+        let (mut downstream, publisher) = CodexWebSocketEventStream::pending(rx);
+        let tx = publisher.sender(tx);
+        peer.send(Message::Text(quota.to_string())).await.unwrap();
+        let ((reusable, terminal), ()) = tokio::join!(
+            stream_ws_events(&mut client, 1_000, None, &tx, None),
+            async move {
+                assert_eq!(downstream.recv().await.unwrap().unwrap(), quota);
+            },
+        );
+        assert!(!reusable);
+        assert!(
+            terminal.is_none(),
+            "cancelled consumers get no quota terminal"
+        );
+    }
+
+    #[tokio::test]
+    async fn websocket_close_ignores_quota_snapshot_superseded_by_available_credits() {
+        let (io, peer) = tokio::io::duplex(1024);
+        let mut client = WebSocketStream::from_raw_socket(io, Role::Client, None).await;
+        let mut peer = WebSocketStream::from_raw_socket(peer, Role::Server, None).await;
+        let (tx, rx) = mpsc::channel(16);
+        let (_stream, publisher) = CodexWebSocketEventStream::pending(rx);
+        for (has_credits, balance) in [(false, "0"), (true, "5")] {
+            let report = serde_json::json!({"type":"codex.rate_limits","rate_limits":{
+                "allowed":false,"limit_reached":true,"primary":{
+                    "used_percent":100,"window_minutes":10080,"reset_at":4102444800_u64
+                }},"credits":{"has_credits":has_credits,"unlimited":false,"balance":balance}});
+            peer.send(Message::Text(report.to_string())).await.unwrap();
+        }
+        peer.send(Message::Close(None)).await.unwrap();
+        let (reusable, terminal) =
+            stream_ws_events(&mut client, 1_000, None, &publisher.sender(tx), None).await;
+        assert!(!reusable);
+        let error = terminal.unwrap().unwrap_err();
+        assert_ne!(error.status, 429);
+        assert!(error.usage_limit.is_none());
+        assert_eq!(
+            error.detail.as_deref(),
+            Some(WEBSOCKET_MISSING_TERMINAL_DETAIL)
+        );
+    }
+
     #[tokio::test]
     async fn websocket_diagnostics_names_timeout_phase_and_wait() {
         for (started, phase) in [(false, "response_start"), (true, "response_idle")] {
+            let writer = crate::logging::writer::FixtureWriter::new();
+            let _scope = writer.enter();
             let temp = tempfile::tempdir().unwrap();
             let settings = diagnostics_settings(temp.path());
             let path = settings.clone().sync_scope(crate::logging::log_file);
@@ -3128,7 +3584,7 @@ mod tests {
                     );
                 })
                 .await;
-            let logs = diagnostic_records(&path);
+            let logs = diagnostic_records(&writer, &path);
             let timeout = logs
                 .iter()
                 .find(|log| log["msg"] == "websocket_timeout")
@@ -3274,19 +3730,19 @@ mod tests {
             pool_take_for_turn(&reservation).is_none(),
             "closed socket must not be handed out"
         );
-        invalidate_codex_websocket_pool_owner(&owner);
+        invalidate_pool_for_owner(&owner);
     }
 
-    fn main_owner(session_id: &str) -> ConversationIdentity {
-        ConversationIdentity::Main(session_id.to_string())
+    fn main_owner(session_id: &str) -> ContinuationOwner {
+        ContinuationOwner::Main(session_id.to_string())
     }
 
-    fn agent_owner(session_id: &str, agent_id: &str) -> ConversationIdentity {
-        ConversationIdentity::Agent(session_id.to_string(), agent_id.to_string())
+    fn agent_owner(session_id: &str, agent_id: &str) -> ContinuationOwner {
+        ContinuationOwner::Agent(session_id.to_string(), agent_id.to_string())
     }
 
     fn test_continuation(
-        owner: Option<ConversationIdentity>,
+        owner: Option<ContinuationOwner>,
         turn_id: Option<u64>,
         previous_response_id: Option<&str>,
         origin_socket_id: Option<u64>,
@@ -3534,7 +3990,7 @@ mod tests {
             }
             previous_socket = socket;
         }
-        invalidate_codex_websocket_pool_owner(&owner);
+        invalidate_pool_for_owner(&owner);
         server.abort();
         let _ = server.await;
     }
@@ -3554,6 +4010,7 @@ mod tests {
         let entry = Arc::new(PoolEntry::new(websocket));
         let ready = ReadyWebSocket {
             ws_url: "ws://local-duplex".into(),
+            headers: HeaderMap::new(),
             entry,
             used_pooled: false,
             reservation: Some(reservation.clone()),
@@ -3562,13 +4019,8 @@ mod tests {
             diagnostics: WsDiagnostics::new(None, &HeaderMap::new(), None),
         };
         let body = serde_json::json!({"type":"response.create","input":"x".repeat(4096)});
-        let events = start_codex_websocket_events(
-            ready,
-            &body,
-            body.to_string(),
-            &HeaderMap::new(),
-            Some(&reservation),
-        );
+        let events =
+            start_codex_websocket_events(ready, &body, body.to_string(), Some(&reservation));
         let mut first_byte = [0];
         peer.read_exact(&mut first_byte).await.unwrap();
         drop(events);
@@ -3625,6 +4077,29 @@ mod tests {
         write_request(&mut websocket, body.clone()).await.unwrap();
 
         assert_eq!(peer.next().await.unwrap().unwrap(), Message::Text(body));
+    }
+
+    #[test]
+    fn wave3b_typed_wss_read_close_uses_missing_terminal_contract() {
+        use tokio_tungstenite::tungstenite::Error;
+        let diagnostics = WsDiagnostics::new(None, &HeaderMap::new(), None);
+        for kind in [
+            std::io::ErrorKind::UnexpectedEof,
+            std::io::ErrorKind::ConnectionReset,
+        ] {
+            let error = PrematureReadEnd::Error(Error::Io(std::io::Error::from(kind)))
+                .finish(None, &diagnostics);
+            assert_eq!(
+                error.detail.as_deref(),
+                Some(WEBSOCKET_MISSING_TERMINAL_DETAIL)
+            );
+            assert!(super::super::retryable_live_start_codex_error(&error));
+        }
+        let error =
+            PrematureReadEnd::Error(Error::Io(std::io::Error::other("synthetic read error")))
+                .finish(None, &diagnostics);
+        assert_eq!(error.detail, None);
+        assert!(error.message.contains("synthetic read error"));
     }
 
     fn assert_ambiguous_request_write_is_not_retryable(error: &CodexError) {
@@ -3697,6 +4172,45 @@ mod tests {
         assert_ambiguous_request_write_is_not_retryable(&error);
     }
 
+    #[test]
+    fn relay_cleanup_retains_turn_without_input_delta() {
+        use super::super::continuation::ContinuationCandidate;
+        use super::super::translate::request::{ResponsesContentPart, ResponsesInputItem};
+
+        let owner = agent_owner("relay-session", "relay-agent");
+        let reservation = ContinuationReservation::new(
+            ContinuationCandidate {
+                turn_id: Some(19),
+                previous_response_id: Some("fixture-previous".into()),
+                input_delta: Some(vec![ResponsesInputItem::Message {
+                    role: "user".into(),
+                    content: vec![ResponsesContentPart::InputText {
+                        text: "ordinary append".into(),
+                    }],
+                }]),
+                input_delta_count: 1,
+                disabled_reason: None,
+            },
+            Some(owner.clone()),
+            Some(7),
+        );
+        let (_, rx) = mpsc::channel(64);
+        let (stream, _) = CodexWebSocketEventStream::pending(rx);
+        let stream = stream.track_attempt(Some(&reservation), false);
+        let relay = stream.delivery_guard().unwrap();
+        assert_eq!(relay.reservation.owner(), Some(&owner));
+        assert_eq!(relay.reservation.turn_id(), reservation.turn_id());
+        assert!(relay.reservation.pool_enabled());
+        assert!(
+            relay.reservation.candidate().input_delta.is_none(),
+            "relay cleanup must not own a copy of the input delta"
+        );
+        assert_eq!(
+            reservation.candidate().input_delta.as_ref().unwrap().len(),
+            1
+        );
+    }
+
     #[tokio::test]
     async fn stale_delivery_cleanup_preserves_same_socket_republished_by_new_turn() {
         let _registry =
@@ -3721,7 +4235,7 @@ mod tests {
         assert!(super::super::continuation::is_current_turn_for_owner(
             &newer
         ));
-        invalidate_codex_websocket_pool_owner(&owner);
+        invalidate_pool_for_owner(&owner);
     }
 
     #[tokio::test]
@@ -3775,6 +4289,133 @@ mod tests {
         drop(guard);
         drop(leased);
         clear_codex_websocket_pool_for_tests();
+    }
+
+    #[test]
+    fn returned_sockets_enforce_idle_cap() {
+        // The cap is startup-only; run this exact test in a fresh process.
+        const CHILD: &str = "CCP_TEST_IDLE_CAP_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let module = module_path!().split_once("::").unwrap().1;
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg(format!("{module}::returned_sockets_enforce_idle_cap"))
+                .args(["--exact", "--nocapture"])
+                .env(CHILD, "1")
+                .env("CCP_CODEX_WEBSOCKET_IDLE_CAP", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        assert_eq!(crate::config::codex_cache_policy().idle_cap, 1);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let url = format!("http://{}/responses", listener.local_addr().unwrap());
+                    let client = test_websocket_client();
+                    let proxy = WebSocketProxyConfig::direct();
+                    let headers = HeaderMap::new();
+                    let body = serde_json::json!({"type":"response.create","input":[]});
+                    let ctx = RequestContext {
+                        req_id: "pool-return-cap".into(),
+                        session_id: None,
+                        session_seq: None,
+                        provider: "codex".into(),
+                        traffic: None,
+                        monitor: None,
+                    };
+                    let first = main_owner("return-cap-first");
+                    let second = main_owner("return-cap-second");
+                    let request = continuation_request();
+                    let first_reservation = super::super::continuation::reserve_owner_request(
+                        Some(&first),
+                        &request,
+                        false,
+                        true,
+                    );
+                    let second_reservation = super::super::continuation::reserve_owner_request(
+                        Some(&second),
+                        &request,
+                        false,
+                        true,
+                    );
+                    let start = |reservation| {
+                        codex_websocket_event_stream(
+                            &client,
+                            &proxy,
+                            &url,
+                            &headers,
+                            &body,
+                            &ctx,
+                            None,
+                            1_000,
+                            1_000,
+                            Some(reservation),
+                        )
+                    };
+                    let accept_request = || async {
+                        let (socket, _) = listener.accept().await.unwrap();
+                        let mut peer = tokio_tungstenite::accept_async(socket).await.unwrap();
+                        assert!(matches!(peer.next().await, Some(Ok(Message::Text(_)))));
+                        peer
+                    };
+                    let (first_events, mut first_peer) =
+                        tokio::join!(start(&first_reservation), accept_request());
+                    let (second_events, mut second_peer) =
+                        tokio::join!(start(&second_reservation), accept_request());
+                    let mut first_events = first_events.unwrap();
+                    let mut second_events = second_events.unwrap();
+                    assert!(WS_POOL.lock().unwrap().is_empty());
+
+                    let terminal = Message::Text(
+                        serde_json::json!({
+                            "type": "response.completed",
+                            "response": {"id": "response-returned", "status": "completed"},
+                        })
+                        .to_string(),
+                    );
+                    first_peer.send(terminal.clone()).await.unwrap();
+                    assert!(first_events.recv().await.unwrap().is_ok());
+                    assert!(first_events.recv().await.is_none());
+                    first_events.accept_terminal();
+                    assert_eq!(pooled_socket_id_for_tests(&first), first_events.socket_id());
+                    assert!(first_events.socket_id().is_some());
+                    assert!(
+                        pooled_socket_id_for_tests(&second).is_none(),
+                        "second turn is still active"
+                    );
+
+                    // The active socket still delivers its terminal. EOF on its
+                    // turn channel means the driver completed the real return path.
+                    second_peer.send(terminal).await.unwrap();
+                    assert!(second_events.recv().await.unwrap().is_ok());
+                    assert!(second_events.recv().await.is_none());
+                    second_events.accept_terminal();
+                    assert!(second_events.socket_id().is_some());
+                    assert_ne!(first_events.socket_id(), second_events.socket_id());
+                    assert_eq!(
+                        WS_POOL.lock().unwrap().len(),
+                        1,
+                        "idle cap without another checkout"
+                    );
+                    assert!(pooled_socket_id_for_tests(&first).is_none());
+                    assert_eq!(
+                        pooled_socket_id_for_tests(&second),
+                        second_events.socket_id()
+                    );
+                    assert!(matches!(
+                        first_peer.next().await,
+                        None | Some(Err(_) | Ok(Message::Close(_)))
+                    ));
+                    invalidate_pool_for_owner(&second);
+                })
+                .await
+                .expect("both local turns must return and the evicted socket must close");
+            });
     }
 
     #[tokio::test]
@@ -3923,7 +4564,8 @@ mod tests {
         let started = tokio::time::Instant::now();
         *gate.last_start.lock().await = Some(started + Duration::from_secs(300));
 
-        gate.wait_to_start(async {}).await;
+        gate.wait_for_window().await;
+        assert!(gate.try_start().await);
 
         assert_eq!(started.elapsed(), Duration::ZERO);
         assert_eq!(WS_CONNECT_GATE.start_spacing, Duration::from_secs(1));
@@ -3931,38 +4573,38 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn connect_gate_spaces_starts_without_serializing_handshakes() {
-        let gate = Arc::new(WebSocketConnectGate::new(Duration::from_secs(1)));
-        let preflight_started = Arc::new(tokio::sync::Notify::new());
-        let release_first = Arc::new(tokio::sync::Notify::new());
+        let gate = WebSocketConnectGate::new(Duration::from_secs(1));
+        let release_first = tokio::sync::Notify::new();
         let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        let first = connect_with_policy(
+            &gate,
+            Duration::from_secs(10),
+            Duration::from_secs(3),
+            || {},
+            || async { Ok(HeaderMap::new()) },
+            |_, _| async {
+                started_tx.send(tokio::time::Instant::now()).unwrap();
+                release_first.notified().await;
+                Ok(())
+            },
+        );
+        tokio::pin!(first);
+        assert!(futures_util::poll!(&mut first).is_pending());
+        let first_started = started_rx.try_recv().unwrap();
 
-        let first_gate = gate.clone();
-        let first_preflight = preflight_started.clone();
-        let first_release = release_first.clone();
-        let first_tx = started_tx.clone();
-        let first = tokio::spawn(async move {
-            first_gate
-                .wait_to_start(async move {
-                    first_preflight.notify_one();
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                })
-                .await;
-            first_tx.send(tokio::time::Instant::now()).unwrap();
-            first_release.notified().await;
-        });
-        preflight_started.notified().await;
-
-        let second_gate = gate.clone();
-        let second = tokio::spawn(async move {
-            second_gate.wait_to_start(async {}).await;
-            started_tx.send(tokio::time::Instant::now()).unwrap();
-        });
-        let first_started = started_rx.recv().await.unwrap();
-        let second_started = started_rx.recv().await.unwrap();
-
+        let second = connect_with_policy(
+            &gate,
+            Duration::from_secs(10),
+            Duration::from_secs(3),
+            || {},
+            || async { Ok(HeaderMap::new()) },
+            |_, _| async { Ok(tokio::time::Instant::now()) },
+        );
+        let second_started = tokio::select! {
+            _ = &mut first => panic!("first handshake must still be in flight"),
+            result = second => result.unwrap(),
+        };
         assert!(second_started.duration_since(first_started) >= Duration::from_secs(1));
-        assert!(!first.is_finished());
-        second.await.unwrap();
         release_first.notify_one();
         first.await.unwrap();
     }
@@ -3977,8 +4619,9 @@ mod tests {
             &gate,
             Duration::from_secs(10),
             Duration::from_secs(3),
-            || async {},
-            || {
+            || {},
+            || async { Ok(HeaderMap::new()) },
+            |_, _| {
                 attempts.fetch_add(1, Ordering::SeqCst);
                 starts.lock().unwrap().push(tokio::time::Instant::now());
                 async {
@@ -3997,8 +4640,9 @@ mod tests {
             &gate,
             Duration::from_secs(10),
             Duration::from_secs(3),
-            || async {},
-            || {
+            || {},
+            || async { Ok(HeaderMap::new()) },
+            |_, _| {
                 starts.lock().unwrap().push(tokio::time::Instant::now());
                 async { Ok::<(), ConnectAttemptError>(()) }
             },
@@ -4020,8 +4664,9 @@ mod tests {
             &gate,
             Duration::from_secs(10),
             Duration::from_secs(3),
-            || async {},
-            || {
+            || {},
+            || async { Ok(HeaderMap::new()) },
+            |_, _| {
                 let attempt = attempts.fetch_add(1, Ordering::SeqCst);
                 starts.lock().unwrap().push(tokio::time::Instant::now());
                 async move {
@@ -4054,6 +4699,162 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn upgrade_retry_profile_check_preserves_spacing_between_requests() {
+        let gate = WebSocketConnectGate::new(Duration::from_secs(1));
+        let profile_check = tokio::sync::Notify::new();
+        let release_profile = tokio::sync::Notify::new();
+        let (upgrades, mut origin) = mpsc::unbounded_channel();
+        let mut checks = 0;
+        let mut attempt = 0;
+        let primary = connect_with_policy(
+            &gate,
+            Duration::from_secs(10),
+            Duration::from_secs(3),
+            || {},
+            || {
+                checks += 1;
+                let delayed = checks == 2;
+                let profile_check = &profile_check;
+                let release_profile = &release_profile;
+                async move {
+                    if delayed {
+                        profile_check.notify_one();
+                        release_profile.notified().await;
+                    }
+                    Ok(HeaderMap::new())
+                }
+            },
+            |_, _| {
+                attempt += 1;
+                let attempt = attempt;
+                let upgrades = &upgrades;
+                async move {
+                    upgrades
+                        .send(("primary", tokio::time::Instant::now()))
+                        .unwrap();
+                    if attempt == 1 {
+                        Err(origin_forbidden_error())
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+        );
+        tokio::pin!(primary);
+        assert!(futures_util::poll!(&mut primary).is_pending());
+        let ("primary", initial_start) = origin.try_recv().unwrap() else {
+            panic!("expected initial Upgrade")
+        };
+
+        tokio::select! {
+            _ = profile_check.notified() => {},
+            _ = &mut primary => panic!("retry must wait for the profile check"),
+        }
+        assert!(initial_start.elapsed() >= Duration::from_secs(3));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        connect_with_policy(
+            &gate,
+            Duration::from_secs(10),
+            Duration::from_secs(3),
+            || {},
+            || async { Ok(HeaderMap::new()) },
+            |_, _| async {
+                upgrades
+                    .send(("neighbor", tokio::time::Instant::now()))
+                    .unwrap();
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        let ("neighbor", neighbor_start) = origin.try_recv().unwrap() else {
+            panic!("expected neighboring Upgrade while the profile check is pending")
+        };
+
+        release_profile.notify_one();
+        primary.await.unwrap();
+        let ("primary", retry_start) = origin.try_recv().unwrap() else {
+            panic!("expected retry Upgrade")
+        };
+        assert_eq!(origin.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+        assert!(
+            retry_start.duration_since(neighbor_start) >= Duration::from_secs(1),
+            "the retry reached the origin {:?} after the neighboring Upgrade",
+            retry_start.duration_since(neighbor_start)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn websocket_proxy_connect_refusal_survives_header_timeout() {
+        let gate = WebSocketConnectGate::new(Duration::ZERO);
+        let timeout = Duration::from_secs(2);
+
+        let obs_text_response = b"HTTP/1.1 503 Service indisponible \xe9\r\nRetry-After: 120\r\n";
+        let prefix_before_code = b"HTTP/1.1 50".len();
+        for (response, split, expected_status) in [
+            (
+                b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 120\r\n".as_slice(),
+                prefix_before_code,
+                503,
+            ),
+            (b"HTTP/1.1 503 ".as_slice(), prefix_before_code, 503),
+            (b"HTTP/1.1 503".as_slice(), prefix_before_code, 0),
+            (obs_text_response.as_slice(), b"HTTP/1.1 503 ".len(), 503),
+            (obs_text_response.as_slice(), 0, 503),
+        ] {
+            let (client, mut proxy) = tokio::io::duplex(4096);
+            let mut client = Some(client);
+            let serve = async {
+                let mut head =
+                    [0; b"CONNECT 127.0.0.1:4443 HTTP/1.1\r\nHost: 127.0.0.1:4443\r\n\r\n".len()];
+                proxy.read_exact(&mut head).await.unwrap();
+                assert!(head.starts_with(b"CONNECT 127.0.0.1:4443 "));
+                if split != 0 {
+                    proxy.write_all(&response[..split]).await.unwrap();
+                    tokio::task::yield_now().await;
+                }
+                proxy.write_all(&response[split..]).await.unwrap();
+                std::future::pending::<()>().await;
+            };
+            let started = tokio::time::Instant::now();
+            let connect = connect_with_policy(
+                &gate,
+                timeout,
+                Duration::ZERO,
+                || {},
+                || async { Ok(HeaderMap::new()) },
+                |_, proxy_refusal_status| {
+                    let io = client.take().expect("only one CONNECT attempt");
+                    async move {
+                        establish_connect_tunnel(
+                            Box::new(io),
+                            "127.0.0.1:4443",
+                            None,
+                            &proxy_refusal_status,
+                        )
+                        .await
+                        .map(|_| ())
+                        .map_err(ConnectAttemptError::ProxyTunnel)
+                    }
+                },
+            );
+            let error = tokio::select! {
+                // Poll the duplex peer first so the client sees the prefix before the suffix.
+                biased;
+                () = serve => unreachable!(),
+                result = connect => result.unwrap_err(),
+            };
+            assert_eq!(started.elapsed(), timeout);
+            assert_eq!(error.status, expected_status, "response split at {split}");
+            assert_eq!(error.retry_after, None);
+            assert_eq!(
+                error.detail.as_deref(),
+                (expected_status != 0).then_some(WEBSOCKET_PROXY_TUNNEL_REJECTED_DETAIL)
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn proxy_connect_403_is_not_retried() {
         let gate = WebSocketConnectGate::new(Duration::ZERO);
         let attempts = AtomicUsize::new(0);
@@ -4062,8 +4863,9 @@ mod tests {
             &gate,
             Duration::from_secs(10),
             Duration::from_secs(3),
-            || async {},
-            || {
+            || {},
+            || async { Ok(HeaderMap::new()) },
+            |_, _| {
                 attempts.fetch_add(1, Ordering::SeqCst);
                 async {
                     Err::<(), ConnectAttemptError>(ConnectAttemptError::ProxyTunnel(
@@ -4106,6 +4908,7 @@ mod tests {
             &proxy_config,
             "wss://codex.invalid/backend-api/codex/responses",
             &HeaderMap::new(),
+            &OnceLock::new(),
         )
         .await
         {
@@ -4154,15 +4957,20 @@ mod tests {
         let client = test_websocket_client();
         let proxy_config = WebSocketProxyConfig::direct();
         let url = format!("ws://{addr}/backend-api/codex/responses");
-        let headers = HeaderMap::new();
         let gate = WebSocketConnectGate::new(Duration::ZERO);
 
         let error = match connect_with_policy(
             &gate,
             Duration::from_secs(1),
             Duration::ZERO,
-            || async {},
-            || connect_once(&client, &proxy_config, &url, &headers),
+            || {},
+            || async { Ok(HeaderMap::new()) },
+            |headers, proxy_refusal_status| {
+                let (client, proxy_config, url) = (&client, &proxy_config, &url);
+                async move {
+                    connect_once(client, proxy_config, url, &headers, &proxy_refusal_status).await
+                }
+            },
         )
         .await
         {
@@ -4188,8 +4996,9 @@ mod tests {
             &gate,
             Duration::from_secs(2),
             Duration::from_secs(3),
-            || async {},
-            || {
+            || {},
+            || async { Ok(HeaderMap::new()) },
+            |_, _| {
                 let attempt = attempts.fetch_add(1, Ordering::SeqCst);
                 async move {
                     if attempt == 0 {
@@ -4474,7 +5283,8 @@ mod tests {
 
     #[test]
     fn websocket_metadata_does_not_serialize_typed_owner() {
-        let writer = crate::logging::writer::pause_for_fixture();
+        let writer = crate::logging::writer::FixtureWriter::new();
+        let _scope = writer.enter();
         let temp = tempfile::tempdir().unwrap();
         let traffic = crate::traffic::test_capture(temp.path().join("traffic"));
         let owner = agent_owner("session-secret", "agent-secret");
@@ -4487,10 +5297,7 @@ mod tests {
             false,
         );
 
-        drop(writer);
-        assert!(crate::logging::flush_diagnostics(
-            std::time::Duration::from_secs(2)
-        ));
+        writer.flush();
         let artifact = std::fs::read_dir(traffic.root())
             .unwrap()
             .next()
@@ -4545,7 +5352,7 @@ mod tests {
         let _pool_test_guard = lock_codex_websocket_pool_for_tests().await;
         let owner = agent_owner("replacement-session", "replacement-agent");
         super::super::continuation::clear_continuation_for_owner(Some(&owner));
-        invalidate_codex_websocket_pool_owner(&owner);
+        invalidate_pool_for_owner(&owner);
         let request = continuation_request();
         let reserved = super::super::continuation::continuation_candidate_for_owner(
             Some(&owner),
@@ -4571,6 +5378,7 @@ mod tests {
             Some(&continuation),
             50,
             50,
+            fixed_upgrade_headers(&HeaderMap::new()),
         )
         .await
         {
@@ -4589,7 +5397,7 @@ mod tests {
             &replacement
         ));
 
-        invalidate_codex_websocket_pool_owner(&owner);
+        invalidate_pool_for_owner(&owner);
         super::super::continuation::abort_continuation_for_owner(&reserved);
     }
 
@@ -4600,7 +5408,7 @@ mod tests {
         let _pool_test_guard = lock_codex_websocket_pool_for_tests().await;
         let owner = main_owner("dead-origin-session");
         super::super::continuation::clear_continuation_for_owner(Some(&owner));
-        invalidate_codex_websocket_pool_owner(&owner);
+        invalidate_pool_for_owner(&owner);
         let request = continuation_request();
         let reserved = super::super::continuation::continuation_candidate_for_owner(
             Some(&owner),
@@ -4649,6 +5457,7 @@ mod tests {
             Some(&continuation),
             50,
             50,
+            fixed_upgrade_headers(&HeaderMap::new()),
         )
         .await
         {
@@ -4688,7 +5497,7 @@ mod tests {
             &exact
         ));
 
-        invalidate_codex_websocket_pool_owner(&owner);
+        invalidate_pool_for_owner(&owner);
         super::super::continuation::abort_continuation_for_owner(&reserved);
     }
 
@@ -4717,7 +5526,7 @@ mod tests {
         let _pool_test_guard = lock_codex_websocket_pool_for_tests().await;
         let owner = agent_owner("terminal-order-session", "terminal-order-agent");
         super::super::continuation::clear_continuation_for_owner(Some(&owner));
-        invalidate_codex_websocket_pool_owner(&owner);
+        invalidate_pool_for_owner(&owner);
         let request = continuation_request();
         let continuation = super::super::continuation::continuation_candidate_for_owner(
             Some(&owner),
@@ -4797,7 +5606,7 @@ mod tests {
         }
         server.await.unwrap();
 
-        invalidate_codex_websocket_pool_owner(&owner);
+        invalidate_pool_for_owner(&owner);
         super::super::continuation::abort_continuation_for_owner(&continuation);
     }
 
@@ -4808,7 +5617,7 @@ mod tests {
         let _pool_test_guard = lock_codex_websocket_pool_for_tests().await;
         let owner = main_owner("dropped-terminal-receiver-session");
         super::super::continuation::clear_continuation_for_owner(Some(&owner));
-        invalidate_codex_websocket_pool_owner(&owner);
+        invalidate_pool_for_owner(&owner);
         let request = continuation_request();
         let continuation = super::super::continuation::continuation_candidate_for_owner(
             Some(&owner),
@@ -4858,6 +5667,7 @@ mod tests {
             Some(&continuation),
             1_000,
             1_000,
+            fixed_upgrade_headers(&headers),
         )
         .await
         .unwrap();
@@ -4866,7 +5676,6 @@ mod tests {
             ready,
             &body,
             serde_json::to_string(&body).unwrap(),
-            &headers,
             Some(&continuation),
         );
 
@@ -4900,7 +5709,7 @@ mod tests {
         let _pool_test_guard = lock_codex_websocket_pool_for_tests().await;
         let owner = main_owner("dropped-terminal-receiver-session");
         super::super::continuation::clear_continuation_for_owner(Some(&owner));
-        invalidate_codex_websocket_pool_owner(&owner);
+        invalidate_pool_for_owner(&owner);
         let request = continuation_request();
         let continuation = super::super::continuation::continuation_candidate_for_owner(
             Some(&owner),
@@ -4950,6 +5759,7 @@ mod tests {
             Some(&continuation),
             1_000,
             1_000,
+            fixed_upgrade_headers(&headers),
         )
         .await
         .unwrap();
@@ -4958,7 +5768,6 @@ mod tests {
             ready,
             &body,
             serde_json::to_string(&body).unwrap(),
-            &headers,
             Some(&continuation),
         );
 
@@ -4994,7 +5803,7 @@ mod tests {
         let _pool_test_guard = lock_codex_websocket_pool_for_tests().await;
         let owner = main_owner("dropped-terminal-receiver-session");
         super::super::continuation::clear_continuation_for_owner(Some(&owner));
-        invalidate_codex_websocket_pool_owner(&owner);
+        invalidate_pool_for_owner(&owner);
         let request = continuation_request();
         let continuation = super::super::continuation::continuation_candidate_for_owner(
             Some(&owner),
@@ -5047,6 +5856,7 @@ mod tests {
             Some(&continuation),
             1_000,
             1_000,
+            fixed_upgrade_headers(&headers),
         )
         .await
         .unwrap();
@@ -5055,7 +5865,6 @@ mod tests {
             ready,
             &body,
             serde_json::to_string(&body).unwrap(),
-            &headers,
             Some(&continuation),
         );
 
@@ -5082,7 +5891,7 @@ mod tests {
         .await
         .unwrap();
         assert!(pooled_socket_id_for_tests(&owner).is_none());
-        invalidate_codex_websocket_pool_owner(&owner);
+        invalidate_pool_for_owner(&owner);
         super::super::continuation::abort_continuation_for_owner(&continuation);
     }
 
@@ -5105,7 +5914,7 @@ mod tests {
         assert!(WS_POOL.lock().unwrap().contains_key(&first_owner));
         assert!(WS_POOL.lock().unwrap().contains_key(&sibling_owner));
 
-        invalidate_codex_websocket_pool_owner(&first_owner);
+        invalidate_pool_for_owner(&first_owner);
         assert!(!WS_POOL.lock().unwrap().contains_key(&first_owner));
         assert!(WS_POOL.lock().unwrap().contains_key(&sibling_owner));
         clear_codex_websocket_pool_for_tests();
@@ -5207,8 +6016,8 @@ mod tests {
             &client,
             &WebSocketProxyConfig::direct(),
             &format!("ws://{addr}/backend-api/codex/responses"),
-            &HeaderMap::new(),
             1_000,
+            fixed_upgrade_headers(&HeaderMap::new()),
         )
         .await
         {
@@ -5246,8 +6055,8 @@ mod tests {
             &client,
             &WebSocketProxyConfig::direct(),
             &format!("ws://{addr}/backend-api/codex/responses"),
-            &HeaderMap::new(),
             1_000,
+            fixed_upgrade_headers(&HeaderMap::new()),
         )
         .await
         {
@@ -5314,12 +6123,12 @@ mod tests {
             )
             .build()
             .unwrap();
-        let mut websocket = connect_with_timeout(
+        let (mut websocket, _) = connect_with_timeout(
             &client,
             &WebSocketProxyConfig::direct(),
             "ws://codex.invalid/backend-api/codex/responses",
-            &HeaderMap::new(),
             2_000,
+            fixed_upgrade_headers(&HeaderMap::new()),
         )
         .await
         .unwrap();
@@ -5345,6 +6154,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn connect_tunnel_interruption_is_a_statusless_handshake_error() {
+        let (client, mut proxy) = tokio::io::duplex(4096);
+        let peer = tokio::spawn(async move {
+            let mut request =
+                vec![0; b"CONNECT 127.0.0.1:4443 HTTP/1.1\r\nHost: 127.0.0.1:4443\r\n\r\n".len()];
+            proxy.read_exact(&mut request).await.unwrap();
+            assert!(request.starts_with(b"CONNECT 127.0.0.1:4443 "));
+            proxy.shutdown().await.unwrap();
+        });
+        let Err(error) =
+            establish_connect_tunnel(Box::new(client), "127.0.0.1:4443", None, &OnceLock::new())
+                .await
+        else {
+            panic!("a closed CONNECT response cannot establish a tunnel");
+        };
+        peer.await.unwrap();
+        assert_eq!(error.origin, CodexErrorOrigin::WebSocketHandshake);
+        assert_eq!(error.status, 0);
+        assert_eq!(error.retry_after, None);
+        assert_eq!(
+            error.detail.as_deref(),
+            Some(WEBSOCKET_PROXY_TUNNEL_INTERRUPTED_DETAIL)
+        );
+    }
+
+    #[tokio::test]
     async fn connect_tunnel_accepts_fragmented_non_200_success() {
         let (client, mut proxy) = tokio::io::duplex(4096);
         let proxy_task = tokio::spawn(async move {
@@ -5365,9 +6200,10 @@ mod tests {
         });
 
         let stream: BoxedWebSocketIo = Box::new(client);
-        let mut stream = establish_connect_tunnel(stream, "codex.invalid:4443", None)
-            .await
-            .unwrap();
+        let mut stream =
+            establish_connect_tunnel(stream, "codex.invalid:4443", None, &OnceLock::new())
+                .await
+                .unwrap();
         let mut prefix = [0_u8; 8];
         stream.read_exact(&mut prefix).await.unwrap();
         assert_eq!(&prefix, b"prefixed");
@@ -5389,15 +6225,34 @@ mod tests {
         });
 
         let stream: BoxedWebSocketIo = Box::new(client);
-        let error = match establish_connect_tunnel(stream, "codex.invalid:4443", None).await {
-            Ok(_) => panic!("proxy authentication should be rejected"),
-            Err(error) => error,
-        };
+        let error =
+            match establish_connect_tunnel(stream, "codex.invalid:4443", None, &OnceLock::new())
+                .await
+            {
+                Ok(_) => panic!("proxy authentication should be rejected"),
+                Err(error) => error,
+            };
         assert_eq!(
             error.status,
             http::StatusCode::PROXY_AUTHENTICATION_REQUIRED.as_u16()
         );
         assert_eq!(error.message, "WebSocket proxy authentication failed");
+    }
+
+    #[test]
+    fn websocket_proxy_wildcard_entry_bypasses_ip_literals() {
+        let config = WebSocketProxyConfig::new(
+            None,
+            Some("http://127.0.0.1:8080"),
+            Some("http://127.0.0.1:8081"),
+            Some("example.invalid, *, other.invalid"),
+        );
+        for host in ["127.0.0.1", "[::1]"] {
+            assert!(!config.uses_proxy_for(&format!("ws://{host}/responses")));
+            let secure = format!("wss://{host}/responses");
+            assert!(!config.uses_proxy_for(&secure));
+            assert!(config.http_connect_route(&secure).unwrap().is_none());
+        }
     }
 
     #[test]
@@ -5471,8 +6326,8 @@ mod tests {
             &client,
             &proxy_config,
             "wss://codex.invalid:4443/backend-api/codex/responses",
-            &HeaderMap::new(),
             2_000,
+            fixed_upgrade_headers(&HeaderMap::new()),
         )
         .await
         {
@@ -5791,11 +6646,12 @@ mod tests {
             &client,
             &WebSocketProxyConfig::direct(),
             &url,
-            &HeaderMap::new(),
             1_000,
+            fixed_upgrade_headers(&HeaderMap::new()),
         )
         .await
         .unwrap()
+        .0
     }
 
     #[test]

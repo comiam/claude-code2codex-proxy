@@ -1,5 +1,5 @@
 use super::live_stream::LiveStreamTranslator;
-use super::reducer::{UpstreamStreamError, translate_upstream_bytes_with_policy};
+use super::reducer::{UpstreamStreamError, translate_upstream_bytes_with_request_id};
 use crate::traffic::TrafficCapture;
 
 pub fn translate_stream_bytes(
@@ -17,10 +17,9 @@ pub fn translate_stream_bytes_with_traffic(
     traffic: Option<&TrafficCapture>,
 ) -> Result<Vec<u8>, anyhow::Error> {
     let (events, _) =
-        translate_upstream_bytes_with_policy(upstream, super::IncompleteResponsePolicy::Error)
-            .inspect_err(|error| {
-                write_reducer_error_capture(traffic, error);
-            })?;
+        translate_upstream_bytes_with_request_id(upstream, None).inspect_err(|error| {
+            write_reducer_error_capture(traffic, error);
+        })?;
     Ok(
         LiveStreamTranslator::with_estimated_input_tokens(
             message_id,

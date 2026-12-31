@@ -2,11 +2,8 @@
 use std::collections::HashMap;
 
 use crate::monitor::{TokenObservation, UsageObservation};
-use crate::providers::codex::events::{
-    classify_event_failure, is_standard_max_output_tokens_incomplete,
-};
+use crate::providers::codex::events::classify_event_failure;
 
-use super::IncompleteResponsePolicy;
 use super::event::{SkipDiagnostics, SkippedEvent, TranslationEvent};
 use super::finish::{
     FinishMetadata, ReplayLedger, SnapshotProgress, parse_codex_usage, reasoning_input_item,
@@ -14,8 +11,7 @@ use super::finish::{
 use super::read_rewrite::{BUFFERED_TOOL_MAX_ARGS_BYTES, completed_read_args};
 use super::reasoning_signature::{PendingReasoning, encode_reasoning_signature};
 use super::reducer::{
-    CodexRateLimits, CodexUsage, STOP_END_TURN, STOP_MAX_TOKENS, STOP_TOOL_USE,
-    parse_codex_rate_limits,
+    CodexRateLimits, CodexUsage, STOP_END_TURN, STOP_TOOL_USE, parse_codex_rate_limits,
 };
 use super::request::ResponsesInputItem;
 use super::web_search_compat::{
@@ -85,8 +81,7 @@ pub(crate) struct ResponseState {
     answer_output_started: bool,
     completed_tool_use: bool,
     early_reasoning: bool,
-    early_reasoning_started: bool,
-    incomplete_response_policy: IncompleteResponsePolicy,
+    live_thinking_committed: bool,
     finished: bool,
     response_id: Option<String>,
     replay: Option<ReplayLedger>,
@@ -264,8 +259,7 @@ impl ResponseState {
             answer_output_started: false,
             completed_tool_use: false,
             early_reasoning: false,
-            early_reasoning_started: false,
-            incomplete_response_policy: IncompleteResponsePolicy::Error,
+            live_thinking_committed: false,
             finished: false,
             response_id: None,
             replay: None,
@@ -276,14 +270,6 @@ impl ResponseState {
             usage: UsageObservation::default(),
             rate_limits: None,
         }
-    }
-
-    pub(crate) fn with_incomplete_response_policy(
-        mut self,
-        policy: IncompleteResponsePolicy,
-    ) -> Self {
-        self.incomplete_response_policy = policy;
-        self
     }
 
     pub fn accept(
@@ -314,10 +300,7 @@ impl ResponseState {
                 reasoning_tokens: usage.output_tokens_details_reasoning,
             };
         }
-        let allowed_incomplete = self.incomplete_response_policy
-            == IncompleteResponsePolicy::AllowMaxOutputTokens
-            && is_standard_max_output_tokens_incomplete(payload);
-        if !allowed_incomplete && let Some(failure) = classify_event_failure(payload) {
+        if let Some(failure) = classify_event_failure(payload) {
             return Err(TranslationError::Upstream(failure.message));
         }
         self.accept_inner(payload)
@@ -336,7 +319,7 @@ impl ResponseState {
             if id.len() > 4096 {
                 return Err("Codex response identity limit exceeded".into());
             }
-            // A precommit transport retry may supply a new created envelope.
+            // Both the created and terminal envelopes can identify this response.
             self.response_id = Some(id.to_owned());
         }
         let mut out = Vec::new();
@@ -501,7 +484,7 @@ impl ResponseState {
     pub fn has_semantic_output(&self) -> bool {
         // An empty published thinking block commits retries, but cannot by
         // itself satisfy the successful-completion content check.
-        self.semantic_output_started || self.early_reasoning_started
+        self.semantic_output_started || self.live_thinking_committed
     }
 
     pub(crate) fn abort(&mut self) -> Vec<TranslationEvent> {
@@ -674,7 +657,6 @@ impl ResponseState {
                     .capture(item);
                 self.reasoning_unavailable.insert(output_index);
                 if self.early_reasoning {
-                    self.early_reasoning_started = true;
                     self.start_thinking(output_index, out);
                 }
             }
@@ -754,6 +736,8 @@ impl ResponseState {
                 output_index,
                 anthropic_index: index,
             });
+            // Live thinking may begin with a delta rather than an item start.
+            self.live_thinking_committed |= self.early_reasoning;
             out.push(TranslationEvent::ThinkingStart { index });
         }
         self.thinking
@@ -941,6 +925,13 @@ impl ResponseState {
         let output_index = self.output_index(payload)?;
         if payload.get("item").is_none() {
             return Err("Codex output item completion is missing its item".to_string());
+        }
+        if payload
+            .pointer("/item/type")
+            .and_then(serde_json::Value::as_str)
+            .is_none()
+        {
+            return Err("Codex output item completion is missing a string type".into());
         }
         if let Some(item) = payload.get("item") {
             if let Some(known) = self.unresolved_output_items.get(&output_index)
@@ -1220,12 +1211,15 @@ impl ResponseState {
             return Ok(());
         }
 
-        let Some(mut state) = self.blocks_by_output_index.remove(&(output_index, 0)) else {
+        let key = (output_index, 0);
+        let Some(state) = self.blocks_by_output_index.get_mut(&key) else {
             return Ok(());
         };
 
-        match &mut state {
-            LiveBlock::Text { .. } => unreachable!("message parts completed above"),
+        match state {
+            LiveBlock::Text { .. } => {
+                return Err("Codex output completion does not match the open message".into());
+            }
             LiveBlock::Tool {
                 index,
                 name,
@@ -1236,7 +1230,14 @@ impl ResponseState {
             } => {
                 self.semantic_output_started = true;
                 if *buffer_until_done {
-                    *args_accum = completed_read_args(args_accum, Some(call_id.as_str()))?;
+                    *args_accum = match completed_read_args(args_accum, Some(call_id.as_str())) {
+                        Ok(args) => args,
+                        Err(error) => {
+                            // Abort must not emit a stop for this rejected tool block.
+                            self.blocks_by_output_index.remove(&key);
+                            return Err(error);
+                        }
+                    };
                     out.push(TranslationEvent::ToolDelta {
                         index: *index,
                         partial_json: (args_accum).to_string(),
@@ -1256,6 +1257,7 @@ impl ResponseState {
                 out.push(TranslationEvent::ToolStop { index: *index });
             }
         }
+        self.blocks_by_output_index.remove(&key);
         self.mark_closed(output_index)?;
         Ok(())
     }
@@ -1441,15 +1443,12 @@ impl ResponseState {
         let stream_success = crate::providers::codex::events::event_is_success_terminal(payload)
             && unresolved_items == 0
             && terminal_output_resolved;
-        let allowed_incomplete = self.incomplete_response_policy
-            == IncompleteResponsePolicy::AllowMaxOutputTokens
-            && is_standard_max_output_tokens_incomplete(payload);
-        if !stream_success && !allowed_incomplete {
+        if !stream_success {
             return Err("Codex completion contains unresolved or unsupported output".to_string());
         }
         // Thinking commits the stream but is not an answer. Skipped items and
         // reasoning signatures cannot turn a thinking-only response into success.
-        if self.early_reasoning_started
+        if self.live_thinking_committed
             && !self.answer_output_started
             && !self.completed_tool_use
             && self.completed_searches.is_empty()
@@ -1500,9 +1499,7 @@ impl ResponseState {
         }
         self.search_annotations.clear();
         self.skip_diagnostics.no_representable_output = !self.semantic_output_started;
-        let stop_reason = if allowed_incomplete {
-            STOP_MAX_TOKENS
-        } else if self.saw_tool_use {
+        let stop_reason = if self.saw_tool_use {
             STOP_TOOL_USE
         } else if self.saw_refusal {
             "refusal"
@@ -1563,6 +1560,7 @@ impl ResponseState {
         };
         self.reasoning_by_output_index.remove(&output_index);
         self.semantic_output_started = true;
+        self.live_thinking_committed |= self.early_reasoning;
         let index = self.anthropic_index;
         self.anthropic_index += 1;
         out.push(TranslationEvent::ThinkingStart { index });
@@ -1586,7 +1584,7 @@ impl ResponseState {
             self.reasoning_by_output_index
                 .remove(&thinking.output_index);
             // A real replay carrier supplies content to an early empty block.
-            self.semantic_output_started |= self.early_reasoning_started;
+            self.semantic_output_started |= self.live_thinking_committed;
             out.push(TranslationEvent::ThinkingSignature {
                 index: thinking.anthropic_index,
                 signature: (signature).to_string(),
@@ -1659,22 +1657,25 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn early_reasoning(summary: &str, encrypted: bool) -> ResponseState {
+    fn early_reasoning(summary: &str, encrypted: bool, item_added: bool) -> ResponseState {
         let mut state = ResponseState::new().with_early_reasoning();
         let mut item = json!({"type":"reasoning","id":"r"});
         if encrypted {
             item["encrypted_content"] = json!("encrypted");
         }
-        let events = state
-            .accept(&json!({"type":"response.output_item.added","output_index":0,"item":item}))
-            .unwrap();
+        let first = if item_added {
+            json!({"type":"response.output_item.added","output_index":0,"item":item})
+        } else {
+            json!({"type":"response.reasoning_summary_text.delta","output_index":0,"delta":summary})
+        };
+        let events = state.accept(&first).unwrap();
         assert!(
             events
                 .iter()
                 .any(|event| matches!(event, TranslationEvent::ThinkingStart { .. }))
         );
         assert!(state.has_semantic_output());
-        if !summary.is_empty() {
+        if item_added && !summary.is_empty() {
             state.accept(&json!({"type":"response.reasoning_summary_text.delta","output_index":0,"delta":summary})).unwrap();
         }
         let events = state
@@ -1699,7 +1700,7 @@ mod tests {
             ("thought", true, true),
             ("", false, true),
         ] {
-            let mut state = early_reasoning(summary, encrypted);
+            let mut state = early_reasoning(summary, encrypted, true);
             if skipped {
                 let events = state.accept(&json!({"type":"response.unknown"})).unwrap();
                 assert!(
@@ -1727,8 +1728,11 @@ mod tests {
 
     #[test]
     fn early_thinking_accepts_real_answer_or_completed_tools() {
-        for kind in ["text", "refusal", "tool", "search"] {
-            let mut state = early_reasoning("thought", true);
+        for (kind, item_added) in ["text", "refusal", "tool", "search"]
+            .into_iter()
+            .flat_map(|kind| [true, false].map(|added| (kind, added)))
+        {
+            let mut state = early_reasoning("thought", true, item_added);
             let events = match kind {
                 "text" | "refusal" => {
                     let part = if kind == "text" {
@@ -1774,7 +1778,7 @@ mod tests {
 
     #[test]
     fn early_thinking_rejects_unfinished_tool() {
-        let mut state = early_reasoning("thought", true);
+        let mut state = early_reasoning("thought", true, true);
         state.accept(&json!({"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"f","call_id":"call","name":"Bash"}})).unwrap();
         assert!(
             state

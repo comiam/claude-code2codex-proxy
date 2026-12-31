@@ -13,7 +13,7 @@ use std::sync::{Mutex, OnceLock};
 
 use claude_code_proxy::MessagesRequest;
 use claude_code_proxy::providers::codex::translate::request::{
-    TranslateOptions, translate_openai_compatible_request, translate_request,
+    TranslateOptions, translate_request,
 };
 use serde_json::{Value, json};
 
@@ -204,14 +204,6 @@ fn compact_text_preserves_history_focus_model_tier_and_effort_in_both_lanes() {
                     {"role":"user","content":[{"type":"tool_result","tool_use_id":"call-old","content":"historical result"}]}
                 ]
             })).unwrap();
-            // The OpenAI-compatible translator retains ordinary tool registration,
-            // even when prompt text happens to match the Claude compact detector.
-            let openai_wire = serde_json::to_value(
-                translate_openai_compatible_request(&req, "gpt-5.6-sol".into(), None).unwrap(),
-            )
-            .unwrap();
-            assert!(openai_wire["tools"].is_array());
-            assert_eq!(openai_wire["tool_choice"]["name"], "Read");
             let wire = serde_json::to_value(translate_request(&req, TranslateOptions {
                 session_id: None, service_tier: Some(claude_code_proxy::providers::codex::translate::request::ServiceTier::Priority),
                 model: "gpt-5.6-sol".into(), use_responses_lite: lite,

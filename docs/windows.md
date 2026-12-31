@@ -365,6 +365,10 @@ or PATH to match the intended executable. Restart the server after successful
 installation. Compare the bundled `/proxy-speed` skill with your installed
 copy, inspect before replacing it, and restart Claude Code if you update it.
 
+If upgrading from a multi-provider build, follow [Migrate to Codex-only](src/content/docs/providers/choosing-a-provider.md)
+to update the model names in your PowerShell profile or Claude Code settings.
+The upgrade does not remove any saved credentials or other local data.
+
 ## Troubleshooting
 
 | Symptom | What to do |

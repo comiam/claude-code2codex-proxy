@@ -1,7 +1,7 @@
 //! Synthetic peers exercise CodexHttpClient; these are local forwarding measurements,
 //! not inference, wire delivery, or UI latency measurements.
 use axum::{Router, body::Body, response::Response, routing::post};
-use claude_code_proxy::{MessagesRequest, Provider, providers::codex::CodexProvider};
+use claude_code_proxy::{MessagesHandler, MessagesRequest, providers::codex::CodexProvider};
 use claude_code_proxy::{
     RequestContext,
     auth::{KeychainFileAuthStore, SystemKeychain},
@@ -16,9 +16,10 @@ use futures_util::stream;
 use http_body_util::BodyExt;
 use serde_json::json;
 use std::ffi::{OsStr, OsString};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{sync::Arc, time::Duration};
 static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-// Queue setup includes the process-wide WebSocket startup gate.
+static UNPACED_CONNECTS: std::sync::Once = std::sync::Once::new();
 const QUEUE_FILL_WATCHDOG: Duration = Duration::from_secs(120);
 
 // A blocked native writer or rejected destination must not hold a Tokio runtime
@@ -261,6 +262,7 @@ struct Fixture {
     _auth: tempfile::TempDir,
     server: tokio::task::JoinHandle<()>,
     upstream_closed: Arc<std::sync::atomic::AtomicBool>,
+    upstream_requests: Arc<AtomicUsize>,
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
@@ -279,6 +281,14 @@ impl Drop for PeerBodyDrop {
 }
 
 async fn fixture_mode(delayed: bool, flood: bool, websocket: bool) -> Fixture {
+    // These synthetic peers run in different Tokio runtimes. A stalled-body
+    // test advances its clock past the production gate's last-start time;
+    // another test must not inherit that timestamp. Startup pacing has its own tests.
+    UNPACED_CONNECTS.call_once(|| {
+        claude_code_proxy::providers::codex::websocket::set_zero_websocket_connect_delay_for_tests(
+            true,
+        );
+    });
     // Never fall back to the operator's auth. Configuration/log paths are isolated by
     // the test command's synthetic CCP_CONFIG_DIR and XDG_STATE_HOME environment.
     let auth = tempfile::tempdir().unwrap();
@@ -338,7 +348,10 @@ async fn fixture_mode(delayed: bool, flood: bool, websocket: bool) -> Fixture {
     ]);
     let upstream_closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let body_closed = upstream_closed.clone();
-    let app = Router::new().route("/responses", post(move |headers: http::HeaderMap, axum::Json(payload): axum::Json<serde_json::Value>| { let body_closed = body_closed.clone(); async move {
+    let upstream_requests = Arc::new(AtomicUsize::new(0));
+    let http_requests = upstream_requests.clone();
+    let socket_requests = upstream_requests.clone();
+    let app = Router::new().route("/responses", post(move |headers: http::HeaderMap, axum::Json(payload): axum::Json<serde_json::Value>| { let body_closed = body_closed.clone(); http_requests.fetch_add(1, Ordering::Relaxed); async move {
         assert_eq!(headers["authorization"], "Bearer synthetic-token");
         assert_eq!(payload["model"], "gpt-6-sol");
         if payload["client_metadata"].is_object() {
@@ -375,34 +388,39 @@ async fn fixture_mode(delayed: bool, flood: bool, websocket: bool) -> Fixture {
         if websocket {
             use futures_util::{SinkExt, StreamExt};
             use tokio_tungstenite::tungstenite::Message;
-            let (io, _) = listener.accept().await.unwrap();
-            let mut peer = tokio_tungstenite::accept_async(io).await.unwrap();
-            assert!(matches!(peer.next().await, Some(Ok(Message::Text(_)))));
-            peer.send(Message::Text(json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"flood-message"}}).to_string())).await.unwrap();
-            for _ in 0..256 {
-                if peer
-                    .send(Message::Text(
-                        json!({"type":"response.output_text.delta","output_index":0,"delta":"x".repeat(1024)})
-                            .to_string(),
-                    ))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-            while let Some(Ok(frame)) = peer.next().await {
-                match frame {
-                    Message::Ping(data) => {
-                        if peer.send(Message::Pong(data)).await.is_err() {
-                            break;
-                        }
+            while let Ok((io, _)) = listener.accept().await {
+                let mut peer = tokio_tungstenite::accept_async(io).await.unwrap();
+                assert!(matches!(peer.next().await, Some(Ok(Message::Text(_)))));
+                socket_requests.fetch_add(1, Ordering::Relaxed);
+                peer.send(Message::Text(json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"flood-message"}}).to_string())).await.unwrap();
+                for _ in 0..256 {
+                    if peer
+                        .send(Message::Text(
+                            json!({"type":"response.output_text.delta","output_index":0,"delta":"x".repeat(1024)})
+                                .to_string(),
+                        ))
+                        .await
+                        .is_err()
+                    {
+                        break;
                     }
-                    Message::Close(_) => break,
-                    _ => {}
                 }
+                while let Some(Ok(frame)) = peer.next().await {
+                    match frame {
+                        Message::Ping(data) => {
+                            if peer.send(Message::Pong(data)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Message::Text(_) => {
+                            socket_requests.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Message::Close(_) => break,
+                        _ => {}
+                    }
+                }
+                socket_closed.store(true, std::sync::atomic::Ordering::Release);
             }
-            socket_closed.store(true, std::sync::atomic::Ordering::Release);
         } else {
             axum::serve(listener, app).await.unwrap();
         }
@@ -419,6 +437,7 @@ async fn fixture_mode(delayed: bool, flood: bool, websocket: bool) -> Fixture {
         _auth: auth,
         server,
         upstream_closed,
+        upstream_requests,
     }
 }
 fn context(owner: usize) -> RequestContext {
@@ -865,21 +884,53 @@ async fn cancelled_response_body_closes_http_and_websocket_upstream() {
 }
 
 #[tokio::test]
-async fn stalled_response_body_closes_http_and_websocket_without_success_or_error() {
+async fn stalled_response_body_drains_before_signaling_one_delivery_error() {
+    use claude_code_proxy::{
+        anthropic::sse::parse_sse_events,
+        monitor::{MonitorHandle, RequestStatus},
+        registry::Registry,
+        server::app_with_monitor,
+    };
+    use tower::ServiceExt as _;
+
     let _lock = ENV_LOCK.lock().await;
     for websocket in [false, true] {
         let fixture = fixture_mode(false, true, websocket).await;
-        let response = fixture
-            .provider
-            .handle_messages(messages(128), context(0))
-            .await;
+        let monitor = MonitorHandle::default();
+        let response = app_with_monitor(Arc::new(Registry::default()), Some(monitor.clone()))
+            .oneshot(
+                http::Request::post("/v1/messages")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&messages(128)).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(
             response.status(),
             http::StatusCode::OK,
             "websocket={websocket}"
         );
         let mut body = response.into_body();
-        body.frame().await.unwrap().unwrap();
+        let mut bytes = body
+            .frame()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap()
+            .to_vec();
+        // The first chunk can include an upstream opening ping. After that
+        // chunk is consumed, each of the 64 queue slots holds one delta.
+        let full_queue_events = parse_sse_events(&bytes).len() as u64 + 64;
+        tokio::time::timeout(QUEUE_FILL_WATCHDOG, async {
+            while monitor.snapshot().active[0].stream_chunks < full_queue_events {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the downstream SSE queue must fill before advancing time");
+        tokio::task::yield_now().await;
         tokio::time::pause();
         for _ in 0..299 {
             tokio::time::advance(Duration::from_secs(1)).await;
@@ -911,9 +962,49 @@ async fn stalled_response_body_closes_http_and_websocket_without_success_or_erro
         })
         .await
         .unwrap_or_else(|_| panic!("stalled body must release upstream (websocket={websocket})"));
-        let remaining = body.collect().await.unwrap().to_bytes();
-        let remaining = String::from_utf8_lossy(&remaining);
-        assert!(!remaining.contains("message_stop"));
-        assert!(!remaining.contains("event: error"));
+        loop {
+            match body.frame().await {
+                Some(Ok(frame)) => bytes.extend_from_slice(&frame.into_data().unwrap()),
+                Some(Err(error)) => {
+                    assert!(error.to_string().contains("Downstream delivery stalled"));
+                    break;
+                }
+                None => panic!("stalled delivery must not look like clean EOF"),
+            }
+        }
+        if websocket {
+            // HTTP writers can drop the body immediately after an error.
+            drop(body);
+        } else {
+            assert!(body.frame().await.is_none(), "report the stall only once");
+        }
+        let events = parse_sse_events(&bytes);
+        let snapshot = monitor.snapshot();
+        assert!(snapshot.active.is_empty());
+        assert_eq!(snapshot.recent.len(), 1);
+        let done = &snapshot.recent[0];
+        assert_eq!(done.status, RequestStatus::Failed, "websocket={websocket}");
+        assert_eq!(done.delivery.body_cancelled_at.is_some(), websocket);
+        assert_eq!(done.delivery.body_finished_at.is_some(), !websocket);
+        assert!(
+            done.error
+                .as_deref()
+                .is_some_and(|error| error.contains("Downstream delivery stalled"))
+        );
+        assert_eq!(done.stream_chunks, events.len() as u64);
+        assert_eq!(done.streamed_bytes, bytes.len() as u64);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.data.contains("text_delta"))
+                .count(),
+            65
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event.event.as_deref(), Some("message_stop" | "error")))
+        );
+        assert_eq!(fixture.upstream_requests.load(Ordering::Relaxed), 1);
     }
 }

@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 pub const RETRY_INITIAL_DELAY_MS: u64 = 2000;
 pub const RETRY_MAX_DELAY_MS: u64 = 30_000;
@@ -17,14 +17,34 @@ pub fn should_retry_status(status: u16) -> bool {
 }
 
 pub fn compute_backoff_delay(attempt: u32, retry_after: Option<&str>) -> BackoffOutcome {
-    if let Some(raw) = retry_after
-        && let Ok(raw_secs) = raw.parse::<f64>()
-    {
-        let target_ms = (raw_secs * 1000.0).ceil() as u64;
-        return BackoffOutcome {
-            wait_ms: target_ms.min(RETRY_MAX_DELAY_MS),
-            exceeds_budget: target_ms > RETRY_MAX_DELAY_MS,
-        };
+    compute_backoff_delay_at(attempt, retry_after, SystemTime::now())
+}
+
+fn compute_backoff_delay_at(
+    attempt: u32,
+    retry_after: Option<&str>,
+    now: SystemTime,
+) -> BackoffOutcome {
+    if let Some(raw) = retry_after {
+        if let Ok(raw_secs) = raw.parse::<f64>() {
+            let target_ms = (raw_secs * 1000.0).ceil() as u64;
+            return BackoffOutcome {
+                wait_ms: target_ms.min(RETRY_MAX_DELAY_MS),
+                exceeds_budget: target_ms > RETRY_MAX_DELAY_MS,
+            };
+        }
+        if let Ok(deadline) = httpdate::parse_http_date(raw)
+            && let Ok(wait) = deadline.duration_since(now)
+        {
+            // Sub-millisecond time still counts against the budget, and the
+            // sleep must not fall short of the server's deadline.
+            let target_ms = wait.as_nanos().div_ceil(1_000_000);
+            let budget_ms = u128::from(RETRY_MAX_DELAY_MS);
+            return BackoffOutcome {
+                wait_ms: target_ms.min(budget_ms) as u64,
+                exceeds_budget: target_ms > budget_ms,
+            };
+        }
     }
 
     let mut exp =
@@ -79,4 +99,22 @@ where
         }
     }
     unreachable!()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_after_date_rounds_up_and_respects_budget() {
+        let deadline = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let date = httpdate::fmt_http_date(deadline);
+        let delay = |remaining| compute_backoff_delay_at(0, Some(&date), deadline - remaining);
+        assert_eq!(delay(Duration::from_nanos(1)).wait_ms, 1);
+        let budget = Duration::from_millis(RETRY_MAX_DELAY_MS);
+        assert_eq!(delay(budget).wait_ms, RETRY_MAX_DELAY_MS);
+        assert!(!delay(budget).exceeds_budget);
+        assert!(delay(budget + Duration::from_nanos(1)).exceeds_budget);
+        assert_eq!(compute_backoff_delay(0, Some("0.0001")).wait_ms, 1);
+    }
 }

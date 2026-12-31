@@ -47,6 +47,8 @@ impl Drop for DiagnosticsGuard {
 pub const MAX_LOG_BYTES: u64 = 20 * 1024 * 1024;
 
 static STDERR_SUPPRESSION_DEPTH: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static STDERR_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub const REDACT_KEYS: [&str; 15] = [
     "authorization",
@@ -137,7 +139,7 @@ impl Logger {
             || !fits(&self.base)
             || fields.as_ref().is_some_and(|value| !fits(value))
         {
-            writer::global().omit(None);
+            writer::omit(None);
             return;
         }
         let (verbose, stderr, path) = if config::captured_request_settings().is_some() {
@@ -165,13 +167,13 @@ impl Logger {
         }
 
         let Some(mut line) = writer::bounded_json(&Value::Object(body), false) else {
-            writer::global().omit(None);
+            writer::omit(None);
             return;
         };
         line.push(b'\n');
         let mirror_to_stderr =
             !stderr_suppressed() && (matches!(level, "warn" | "error") || stderr);
-        writer::global().enqueue(writer::Record::log(path, line, mirror_to_stderr));
+        writer::enqueue(writer::Record::log(path, line, mirror_to_stderr));
     }
 }
 
@@ -284,12 +286,7 @@ pub fn redacted_keys() -> HashSet<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
 
-    static STDERR_TEST_LOCK: Mutex<()> = Mutex::new(());
-
-    // A FIFO with no reader models a permanently stalled filesystem syscall.
-    #[cfg(unix)]
     #[test]
     fn ordinary_logger_returns_while_disk_is_stalled() {
         let temp = tempfile::tempdir().unwrap();
@@ -298,22 +295,23 @@ mod tests {
             ("XDG_STATE_HOME".into(), temp.path().display().to_string()),
         ]));
         let path = settings.clone().sync_scope(log_file);
-        // Retention admits only regular files. Pause the real disk worker rather
-        // than making the managed log destination an unaccountable FIFO.
-        let pause = writer::pause_for_fixture();
+        let fixture = writer::FixtureWriter::new();
+        let pause = fixture.pause();
         let (sent, received) = std::sync::mpsc::channel();
-        let emitter = std::thread::spawn(move || {
-            settings.sync_scope(|| {
-                create_logger("stalled-disk").info("still delivering", None);
+        let returned = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _scope = fixture.enter();
+                settings
+                    .sync_scope(|| create_logger("stalled-disk").info("still delivering", None));
                 sent.send(()).unwrap();
-            })
+            });
+            let returned = received
+                .recv_timeout(std::time::Duration::from_millis(300))
+                .is_ok();
+            drop(pause);
+            returned
         });
-        let returned = received
-            .recv_timeout(std::time::Duration::from_millis(300))
-            .is_ok();
-        drop(pause);
-        emitter.join().unwrap();
-        assert!(flush_diagnostics(std::time::Duration::from_secs(2)));
+        fixture.flush();
         let line = std::fs::read_to_string(path).unwrap();
         assert!(returned, "ordinary logging waited for the stalled disk");
         assert!(line.contains("still delivering"));

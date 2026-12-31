@@ -18,6 +18,8 @@ struct Script {
     statusless_at: Option<usize>,
     interrupted_middle: bool,
     recover_after: usize,
+    thinking_only: bool,
+    compatibility_skip: bool,
 }
 
 fn next_events(script: &Mutex<Script>) -> Vec<Value> {
@@ -36,7 +38,15 @@ fn next_events(script: &Mutex<Script>) -> Vec<Value> {
         }})];
     }
     let mut events = vec![];
-    if script.attempts >= script.recover_after {
+    if script.compatibility_skip {
+        events.push(json!({"type":"response.compaction.compacting"}));
+    } else if script.thinking_only {
+        events.extend([
+            json!({"type":"response.created","response":{"id":"resp_thinking"}}),
+            json!({"type":"response.reasoning_summary_text.delta","output_index":0,"delta":"considering"}),
+            json!({"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","summary":[]}}),
+        ]);
+    } else if script.attempts >= script.recover_after {
         events.push(json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_recovered"}}));
         events.push(json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"recovered"}));
         events.push(json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_recovered"}}));
@@ -59,6 +69,9 @@ const CHILD_READY_FILE: &str = "CCP_TEST_EMPTY_COMPLETION_READY_FILE";
 const CASES: &[&str] = &[
     "success",
     "whitespace",
+    "telemetry_inline",
+    "telemetry_tail",
+    "telemetry_with_instruction",
     "text",
     "hook",
     "system",
@@ -160,6 +173,7 @@ async fn start_proxy(
     };
     command
         .env("HOME", directory)
+        .env("USERPROFILE", directory)
         .env("XDG_CONFIG_HOME", directory.join("xdg-config"))
         .env("CCP_CONFIG_DIR", directory)
         .env("XDG_STATE_HOME", directory.join("state"))
@@ -174,7 +188,6 @@ async fn start_proxy(
         .env("CCP_CODEX_BASE_URL", format!("http://{upstream}"))
         .env("CCP_CODEX_PREVIOUS_RESPONSE_ID", "0")
         .env("CCP_CODEX_SERVER_COMPACTION", "0")
-        .env("CCP_ALIAS_PROVIDER", "codex")
         .env("NO_PROXY", "127.0.0.1,localhost")
         .stdout(Stdio::null())
         .stderr(Stdio::from(std::fs::File::create(&stderr).unwrap()));
@@ -290,6 +303,11 @@ async fn run_cases(
         let (_proxy, client, base) = start_proxy(kind, dir.path(), upstream, transport).await;
         for stream in [false, true] {
             for &case in cases {
+                if (case == "compact_skip_json" && stream)
+                    || (case == "compact_skip_sse" && !stream)
+                {
+                    continue;
+                }
                 *script.lock().unwrap() = Script {
                     attempts: 0,
                     fail: case == "failed",
@@ -300,15 +318,24 @@ async fn run_cases(
                         _ => None,
                     },
                     interrupted_middle: case == "interrupted_middle",
-                    recover_after: if matches!(case, "statusless_middle" | "interrupted_middle") {
-                        4
-                    } else {
-                        3
+                    recover_after: match case {
+                        "compact_empty" | "compact_telemetry" => usize::MAX,
+                        "compact_summary" => 1,
+                        "statusless_middle" | "interrupted_middle" => 4,
+                        _ => 3,
                     },
+                    thinking_only: case == "thinking_delta_only",
+                    compatibility_skip: matches!(
+                        case,
+                        "compact_skip_json" | "compact_skip_sse" | "ordinary_skip"
+                    ),
                 };
                 let mut results =
                     vec![json!({"type":"tool_result","tool_use_id":"a","content":"sent"})];
+                let telemetry =
+                    "<system-reminder>Token usage: 150/200; 50 remaining</system-reminder>";
                 match case {
+                    "telemetry_inline" => results.push(json!({"type":"text","text":telemetry})),
                     "whitespace" => results.push(json!({"type":"text","text":" \n\t"})),
                     "text" => results.push(json!({"type":"text","text":"please continue"})),
                     "hook" => results.push(json!({"type":"text","text":"<system-reminder>PostToolUse hook: continue</system-reminder>"})),
@@ -325,15 +352,32 @@ async fn run_cases(
                     json!({"role":"assistant","content":calls}),
                     json!({"role":"user","content":results}),
                 ];
+                if matches!(
+                    case,
+                    "telemetry_tail" | "telemetry_with_instruction" | "compact_telemetry"
+                ) {
+                    let text = if case == "telemetry_with_instruction" {
+                        format!("{telemetry}\nPlease continue.")
+                    } else {
+                        telemetry.to_owned()
+                    };
+                    messages.push(json!({"role":"user","content":text}));
+                }
                 if case == "system" {
                     messages.push(json!({"role":"system","content":"PostToolUse hook: continue"}));
                 }
+                let mut request = json!({
+                    "model":"gpt-5.6-sol","max_tokens":64,"stream":stream,"messages":messages,
+                    "tools":[{"name":"reply","input_schema":{"type":"object","properties":{}}}]
+                });
+                if case.starts_with("compact_") {
+                    request["system"] = json!(
+                        "You are a helpful AI assistant tasked with summarizing conversations."
+                    );
+                }
                 let response = client
                     .post(format!("{base}/v1/messages"))
-                    .json(&json!({
-                        "model":"gpt-5.6-sol","max_tokens":64,"stream":stream,"messages":messages,
-                        "tools":[{"name":"reply","input_schema":{"type":"object","properties":{}}}]
-                    }))
+                    .json(&request)
                     .send()
                     .await
                     .unwrap_or_else(|error| {
@@ -350,15 +394,61 @@ async fn run_cases(
                 if case == "failed" {
                     assert!(!status.is_success(), "{context}");
                     assert_eq!(attempts, 1, "{context}");
+                } else if case.starts_with("compact_") && case != "compact_summary" {
+                    assert!(attempts > 2, "{context}");
+                    assert!(
+                        !body.contains("end_turn") && !body.contains("message_stop"),
+                        "{context}"
+                    );
+                    if stream {
+                        // The proxy has already opened the SSE body with a ping.
+                        assert!(status.is_success(), "{context}");
+                        assert_eq!(body.matches("event: ping").count(), 1, "{context}");
+                        assert_eq!(body.matches("event: error").count(), 1, "{context}");
+                    } else {
+                        assert_eq!(
+                            status,
+                            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                            "{context}"
+                        );
+                        assert_eq!(
+                            serde_json::from_str::<Value>(&body).unwrap()["type"],
+                            "error",
+                            "{context}"
+                        );
+                    }
+                } else if case == "thinking_delta_only" {
+                    assert_eq!(attempts, 1, "{context}");
+                    if stream {
+                        assert!(status.is_success(), "{context}");
+                        assert!(body.contains("considering"), "{context}");
+                        assert_eq!(body.matches("event: error").count(), 1, "{context}");
+                        assert_eq!(body.matches("event: ping").count(), 1, "{context}");
+                        assert!(
+                            !body.contains("end_turn") && !body.contains("message_stop"),
+                            "{context}"
+                        );
+                    } else {
+                        assert_eq!(status, reqwest::StatusCode::BAD_GATEWAY, "{context}");
+                        let error: Value = serde_json::from_str(&body).unwrap();
+                        assert_eq!(error["type"], "error", "{context}");
+                        assert!(error.get("stop_reason").is_none(), "{context}");
+                    }
                 } else {
                     assert!(status.is_success(), "{context}");
-                    let eligible = matches!(case, "success" | "whitespace");
-                    let expected_attempts = if eligible {
-                        2
-                    } else if matches!(case, "statusless_middle" | "interrupted_middle") {
-                        4
-                    } else {
-                        3
+                    let eligible = matches!(
+                        case,
+                        "success"
+                            | "whitespace"
+                            | "telemetry_inline"
+                            | "telemetry_tail"
+                            | "ordinary_skip"
+                    );
+                    let expected_attempts = match case {
+                        "compact_summary" | "ordinary_skip" => 1,
+                        _ if eligible => 2,
+                        "statusless_middle" | "interrupted_middle" => 4,
+                        _ => 3,
                     };
                     assert_eq!(attempts, expected_attempts, "{context}");
                     assert_eq!(body.contains("recovered"), !eligible, "{context}");
@@ -390,9 +480,64 @@ async fn real_process_empty_tool_completion_preserves_negative_cases() {
     .await;
     assert_eq!(
         totals,
-        (104, 296),
+        (128, 352),
         "the full transport/case matrix must stay covered"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compact_requires_a_summary_even_after_a_resolved_tool_turn() {
+    let (requests, _) = run_cases(
+        &["http", "websocket"],
+        &["compact_summary", "compact_empty", "compact_telemetry"],
+        ProxyProcess::FastTestServer,
+    )
+    .await;
+    assert_eq!(requests, 12);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compact_skip_is_not_a_summary_json() {
+    let (requests, _) = run_cases(
+        &["http", "websocket"],
+        &["compact_skip_json"],
+        ProxyProcess::FastTestServer,
+    )
+    .await;
+    assert_eq!(requests, 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compact_skip_is_not_a_summary_sse() {
+    let (requests, _) = run_cases(
+        &["http", "websocket"],
+        &["compact_skip_sse"],
+        ProxyProcess::FastTestServer,
+    )
+    .await;
+    assert_eq!(requests, 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordinary_skip_only_completion_still_succeeds() {
+    let totals = run_cases(
+        &["http", "websocket"],
+        &["ordinary_skip"],
+        ProxyProcess::FastTestServer,
+    )
+    .await;
+    assert_eq!(totals, (4, 4));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reasoning_delta_alone_is_not_an_answer() {
+    let totals = run_cases(
+        &["http", "websocket"],
+        &["thinking_delta_only"],
+        ProxyProcess::FastTestServer,
+    )
+    .await;
+    assert_eq!(totals, (4, 4));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

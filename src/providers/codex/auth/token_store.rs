@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::auth::{AuthStorage, KeychainFileAuthStore, SystemKeychain};
+use crate::auth::{AuthStorage, AuthUpdate, Keychain, KeychainFileAuthStore, SystemKeychain};
 use crate::paths;
 
 pub const KEYCHAIN_SERVICE: &str = "claude-code-proxy.codex";
@@ -21,49 +21,96 @@ pub struct StoredAuth {
 }
 
 pub struct CodexTokenStore<S: AuthStorage<StoredAuth>> {
-    store: S,
+    store: Result<S, paths::InvalidConfigDir>,
 }
 
 impl<S: AuthStorage<StoredAuth>> CodexTokenStore<S> {
     pub fn new(store: S) -> Self {
-        Self { store }
+        Self { store: Ok(store) }
+    }
+
+    fn checked_store(&self) -> anyhow::Result<&S> {
+        self.store.as_ref().map_err(|error| (*error).into())
+    }
+
+    pub(in crate::providers::codex) fn validate_profile(&self) -> anyhow::Result<()> {
+        self.checked_store().map(|_| ())
     }
 
     pub fn load_auth(&self) -> Result<Option<StoredAuth>, anyhow::Error> {
-        self.store.load()
+        self.checked_store()?.load()
+    }
+
+    pub(super) async fn load_auth_async(&self) -> Result<Option<StoredAuth>, anyhow::Error> {
+        self.checked_store()?.load_async().await
     }
 
     pub fn save_auth(&self, value: StoredAuth) -> Result<(), anyhow::Error> {
-        self.store.save(value)
+        self.checked_store()?.save(value)
     }
 
     pub fn clear_auth(&self) -> Result<(), anyhow::Error> {
-        self.store.clear()
+        self.checked_store()?.clear()
     }
 
+    pub(super) async fn replace_if_current(
+        &self,
+        expected: &StoredAuth,
+        next: Option<StoredAuth>,
+    ) -> anyhow::Result<AuthUpdate<StoredAuth>> {
+        self.checked_store()?
+            .replace_if_unchanged(expected, next)
+            .await
+    }
+
+    /// Returns an empty string if no usable profile path could be selected.
     pub fn auth_path(&self) -> String {
-        self.store.path()
+        self.store
+            .as_ref()
+            .map(AuthStorage::path)
+            .unwrap_or_default()
+    }
+}
+
+impl<K: Keychain> CodexTokenStore<KeychainFileAuthStore<StoredAuth, K>> {
+    pub(crate) fn load_auth_with_path(&self) -> anyhow::Result<Option<(StoredAuth, &str)>> {
+        self.checked_store()?.load_with_path()
+    }
+
+    pub(super) fn save_auth_with_path(&self, value: StoredAuth) -> anyhow::Result<&str> {
+        self.checked_store()?.save_with_path(value)
     }
 }
 
 pub type DefaultCodexAuthStore = KeychainFileAuthStore<StoredAuth, SystemKeychain>;
 
 pub fn file_store() -> CodexTokenStore<DefaultCodexAuthStore> {
-    let primary = paths::provider_auth_file("codex");
-    let legacy = paths::provider_legacy_auth_file("codex");
+    let (dirs, config_dir) = crate::config::config_profile();
+    let primary = config_dir.join("codex").join("auth.json");
+    let Some(primary) = primary.to_str() else {
+        return CodexTokenStore {
+            store: Err(paths::InvalidConfigDir),
+        };
+    };
+    let explicit_profile = dirs.env.contains_key("CCP_CONFIG_DIR");
+    let legacy = if explicit_profile {
+        primary.to_owned()
+    } else {
+        paths::legacy_config_dir(&dirs)
+            .join("codex/auth.json")
+            .to_string_lossy()
+            .into_owned()
+    };
     let store = KeychainFileAuthStore::new(
-        primary.to_string_lossy().to_string(),
-        legacy.to_string_lossy().to_string(),
+        primary.to_owned(),
+        legacy,
         KEYCHAIN_SERVICE,
         KEYCHAIN_ACCOUNT,
-        use_macos_keychain(),
+        cfg!(target_os = "macos") && !explicit_profile,
         SystemKeychain,
-    );
+    )
+    .with_blocking_keychain_reader(|service, account| SystemKeychain.read(service, account));
     CodexTokenStore::new(store)
-}
-
-fn use_macos_keychain() -> bool {
-    cfg!(target_os = "macos") && std::env::var_os("CCP_CONFIG_DIR").is_none()
 }
 
 #[cfg(test)]

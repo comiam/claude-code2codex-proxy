@@ -38,7 +38,7 @@ detect_platform() {
 		log_error "Unsupported operating system: $(uname -s)"
 		echo ""
 		echo "${BIN_NAME} supports macOS and Linux."
-		echo "For other platforms, build from source with Bun:"
+		echo "For other platforms, build from source with Cargo:"
 		echo "  git clone https://github.com/${REPO}"
 		echo ""
 		exit 1
@@ -52,7 +52,7 @@ detect_platform() {
 		log_error "Unsupported architecture: $(uname -m)"
 		echo ""
 		echo "${BIN_NAME} prebuilt binaries are available for amd64 and arm64."
-		echo "For other architectures, build from source with Bun:"
+		echo "For other architectures, build from source with Cargo:"
 		echo "  git clone https://github.com/${REPO}"
 		echo ""
 		exit 1
@@ -243,15 +243,34 @@ verify_installation() {
 	echo ""
 
 	echo "Get started:"
-	echo "  ${BIN_NAME} codex auth login    # authenticate with your ChatGPT account, or"
-	echo "  ${BIN_NAME} kimi auth login     # authenticate with your kimi.com account"
+	echo "  ${BIN_NAME} codex auth login    # authenticate with your ChatGPT account"
 	echo "  ${BIN_NAME} serve               # start the proxy"
 	echo ""
 	echo "Documentation: https://github.com/${REPO}"
 	echo ""
 }
 
+usage() {
+	printf '%s\n' \
+		'Usage: bash install.sh [-h|--help]' \
+		'' \
+		'Install a prebuilt claude-code-proxy release for macOS or Linux.' \
+		'  CLAUDE_CODE_PROXY_VERSION      Pin a release version (e.g. v0.1.0).' \
+		'  CLAUDE_CODE_PROXY_INSTALL_DIR  Override the installation directory.'
+}
+
 main() {
+	case $# in
+	0) ;;
+	1)
+		case $1 in
+		-h|--help) usage; return 0 ;;
+		*) usage >&2; return 2 ;;
+		esac
+		;;
+	*) usage >&2; return 2 ;;
+	esac
+
 	echo ""
 	echo "${BIN_NAME} installer"
 	echo ""

@@ -57,7 +57,7 @@ impl PendingReasoning {
     }
 }
 
-fn encodable_replay_parts(id: &str, content: &str) -> bool {
+pub(in crate::providers::codex) fn encodable_replay_parts(id: &str, content: &str) -> bool {
     !id.is_empty()
         && id.len() <= MAX_ID_BYTES
         && !content.is_empty()

@@ -567,33 +567,6 @@ pub(crate) fn translate_request_with_request_id(
     opts: TranslateOptions,
     req_id: Option<&str>,
 ) -> Result<ResponsesRequest, anyhow::Error> {
-    translate_request_inner(req, opts, true, req_id)
-}
-
-pub fn translate_openai_compatible_request(
-    req: &MessagesRequest,
-    model: String,
-    session_id: Option<String>,
-) -> Result<ResponsesRequest, anyhow::Error> {
-    translate_request_inner(
-        req,
-        TranslateOptions {
-            session_id,
-            service_tier: None,
-            model,
-            use_responses_lite: false,
-        },
-        false,
-        None,
-    )
-}
-
-fn translate_request_inner(
-    req: &MessagesRequest,
-    opts: TranslateOptions,
-    apply_codex_config: bool,
-    req_id: Option<&str>,
-) -> Result<ResponsesRequest, anyhow::Error> {
     let instructions = flatten_system_text(req.extra.get("system"));
     let is_compact = is_compact_messages_request(req);
     let mut diagnostics = SkipDiagnostics::default();
@@ -602,8 +575,7 @@ fn translate_request_inner(
     }
     let input = build_input(req, &mut diagnostics);
     // Claude Code compact is a text generation; historical calls stay in input.
-    let text_only_compact = apply_codex_config && is_compact;
-    let (tools, tool_choice) = if text_only_compact {
+    let (tools, tool_choice) = if is_compact {
         (None, None)
     } else {
         (read_tools(req)?, map_tool_choice(req)?)
@@ -695,32 +667,24 @@ fn translate_request_inner(
         out.prompt_cache_key = Some(sid);
     }
 
-    if apply_codex_config {
-        // Full and Lite requests use the session tier; compaction uses its own tier policy.
-        out.service_tier = match req.proxy_speed_snapshot {
-            Some(crate::proxy_speed::ProxySpeedMode::Off) => None,
-            Some(_) if is_compact => resolve_service_tier(opts.service_tier, &out.model)?,
-            Some(crate::proxy_speed::ProxySpeedMode::Fast) => Some(ServiceTier::Fast),
-            Some(crate::proxy_speed::ProxySpeedMode::Ultrafast) => Some(ServiceTier::Ultrafast),
-            None => resolve_service_tier(opts.service_tier, &out.model)?,
-        };
-    }
+    // Full and Lite requests use the session tier; compaction uses its own tier policy.
+    out.service_tier = match req.proxy_speed_snapshot {
+        _ if is_compact => resolve_service_tier(opts.service_tier, &out.model)?,
+        Some(crate::proxy_speed::ProxySpeedMode::Off) => None,
+        Some(crate::proxy_speed::ProxySpeedMode::Fast) => Some(ServiceTier::Fast),
+        Some(crate::proxy_speed::ProxySpeedMode::Ultrafast) => Some(ServiceTier::Ultrafast),
+        None => resolve_service_tier(opts.service_tier, &out.model)?,
+    };
 
     let effort = read_effort(req)?;
-    let codex_effort = to_codex_effort(effort);
-    let mut resolved_effort = if apply_codex_config {
-        resolve_effort(codex_effort)?
-    } else {
-        codex_effort
-    };
-    if apply_codex_config && is_compact {
+    let mut resolved_effort = resolve_effort(to_codex_effort(effort))?;
+    if is_compact {
         resolved_effort = apply_compact_effort_cap(resolved_effort, compact_effort_cap());
     }
     let wants_reasoning = reasoning_requested(resolved_effort.as_ref());
     if resolved_effort.is_some() || opts.use_responses_lite {
         let summary = if wants_reasoning
-            && (!apply_codex_config
-                || reasoning_summary_requested(config::codex_reasoning_summary().as_deref()))
+            && reasoning_summary_requested(config::codex_reasoning_summary().as_deref())
         {
             Some("auto".to_string())
         } else {
@@ -1699,29 +1663,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn service_tier_session_keeps_compact_and_native_legacy_policy_separate() {
+    async fn review_products_session_tier_keeps_compact_policy_separate() {
+        use crate::proxy_speed::ProxySpeedMode::{Fast, Off, Ultrafast};
+
         let dir = tempfile::tempdir().unwrap();
-        config::CodexRequestSettings::for_env(std::collections::HashMap::from([
-            ("CCP_CONFIG_DIR".into(), dir.path().display().to_string()),
-            ("CCP_CODEX_SERVICE_TIER".into(), "priority".into()),
-        ])).scope(async {
-            for mode in [crate::proxy_speed::ProxySpeedMode::Fast, crate::proxy_speed::ProxySpeedMode::Ultrafast] {
-                for (compact, lite) in [(true, false), (false, true), (true, true)] {
-                    let mut req: MessagesRequest = serde_json::from_value(json!({
-                        "messages":[{"role":"user","content":"Summarize the conversation"}],
-                        "system":if compact {"You are a helpful AI assistant tasked with summarizing conversations."} else {"Ordinary request"}
-                    })).unwrap();
-                    req.proxy_speed_snapshot = Some(mode);
-                    let wire = serde_json::to_value(translate_request(&req, TranslateOptions { use_responses_lite: lite, ..opts() }).unwrap()).unwrap();
-                    let expected = if compact { "priority" } else { mode.as_str() };
-                    assert_eq!(wire["service_tier"], expected);
-                }
-                let mut req: MessagesRequest = serde_json::from_value(json!({"messages":[]})).unwrap();
-                req.proxy_speed_snapshot = Some(mode);
-                let wire = serde_json::to_value(translate_openai_compatible_request(&req, "gpt-5.5".into(), None).unwrap()).unwrap();
-                assert!(wire.get("service_tier").is_none());
+        for (global, compact_tier) in [(Some("flex"), "flex"), (None, "priority")] {
+            let mut env = std::collections::HashMap::from([(
+                "CCP_CONFIG_DIR".into(),
+                dir.path().display().to_string(),
+            )]);
+            if let Some(global) = global {
+                env.insert("CCP_CODEX_SERVICE_TIER".into(), global.into());
             }
-        }).await;
+            config::CodexRequestSettings::for_env(env).scope(async {
+                for mode in [Fast, Ultrafast, Off] {
+                    for compact in [true, false] {
+                        for lite in [false, true] {
+                            let mut req: MessagesRequest = serde_json::from_value(json!({
+                                "messages":[{"role":"user","content":"Summarize the conversation"}],
+                                "system":if compact {"You are a helpful AI assistant tasked with summarizing conversations."} else {"Ordinary request"},
+                                "output_config":{"effort":"high"}
+                            })).unwrap();
+                            req.proxy_speed_snapshot = Some(mode);
+                            let wire = serde_json::to_value(translate_request(&req, TranslateOptions {
+                                service_tier: Some(ServiceTier::Priority), use_responses_lite: lite, ..opts()
+                            }).unwrap()).unwrap();
+                            let expected = if compact { Some(compact_tier) } else if mode == Off { None } else { Some(mode.as_str()) };
+                            assert_eq!(wire.get("service_tier").and_then(Value::as_str), expected, "{mode:?} compact={compact} lite={lite} override={global:?}");
+                            assert_eq!(wire["reasoning"]["effort"], if compact { "low" } else { "high" });
+                        }
+                    }
+                }
+            }).await;
+        }
     }
 
     #[test]
@@ -2144,8 +2118,6 @@ mod tests {
             .remove("pattern");
 
         let normal = translate_request(&req, opts()).unwrap();
-        let compatible =
-            translate_openai_compatible_request(&req, "gpt-5.5".to_string(), None).unwrap();
         let lite = translate_request(
             &req,
             TranslateOptions {
@@ -2154,7 +2126,7 @@ mod tests {
             },
         )
         .unwrap();
-        for out in [normal, compatible, lite] {
+        for out in [normal, lite] {
             let wire = serde_json::to_value(out).unwrap();
             let tool = if wire["tools"].is_array() {
                 &wire["tools"][0]
@@ -2940,6 +2912,8 @@ mod tests {
 
     #[test]
     fn task4_input_skip_diagnostics_are_bounded_and_keep_request_identity() {
+        let writer = crate::logging::writer::FixtureWriter::new();
+        let _scope = writer.enter();
         let temp = tempfile::tempdir().unwrap();
         let settings = config::CodexRequestSettings::for_env(std::collections::HashMap::from([
             ("CCP_CONFIG_DIR".into(), temp.path().display().to_string()),
@@ -2961,9 +2935,7 @@ mod tests {
             let wire = serde_json::to_value(translate_request_with_request_id(&req, opts(), Some("task4-input-fixture")).unwrap()).unwrap();
             assert_eq!(wire["input"][1], json!({"type":"function_call_output","call_id":"paired","output":"supported neighbor"}));
         });
-        assert!(crate::logging::flush_diagnostics(
-            std::time::Duration::from_secs(2)
-        ));
+        writer.flush();
         let log = std::fs::read_to_string(log_path).expect("input skip diagnostics");
         assert!(!log.contains("DO_NOT_LOG"));
         let records = log

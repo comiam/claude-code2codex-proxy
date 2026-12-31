@@ -26,21 +26,95 @@ fn version_aliases_print_expected_version() -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
-fn models_prints_all_providers() -> Result<(), Box<dyn std::error::Error>> {
-    let mut cmd = Command::cargo_bin("claude-code-proxy")?;
-    cmd.arg("models");
-    let out = String::from_utf8(cmd.output()?.stdout)?;
-    assert!(out.contains("codex:"));
-    assert!(out.contains("gpt-6.1-terra"));
-    assert!(out.contains("gpt-6.1-terra-fast"));
-    assert!(out.contains("kimi:"));
-    assert!(out.contains("opencode:"));
-    assert!(out.contains("cursor:"));
+fn diagnostics_tolerate_non_unicode_environment() -> Result<(), Box<dyn std::error::Error>> {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
 
-    let mut cmd = Command::cargo_bin("claude-code-proxy")?;
-    cmd.args(["models", "--full"]);
-    cmd.output()?;
+    let temp = TempDir::new()?;
+    let command = || -> Result<Command, Box<dyn std::error::Error>> {
+        let mut cmd = Command::cargo_bin("claude-code-proxy")?;
+        cmd.env_clear()
+            .envs([
+                ("HOME", temp.path()),
+                ("USERPROFILE", temp.path()),
+                ("XDG_CONFIG_HOME", temp.path()),
+                ("XDG_STATE_HOME", temp.path()),
+                ("CCP_CONFIG_DIR", temp.path()),
+            ])
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env(OsString::from_vec(b"CCP_TEST_\xff".to_vec()), "fixture")
+            .env("CCP_TEST_UNUSED", OsString::from_vec(vec![0xff]));
+        Ok(cmd)
+    };
+
+    command()?
+        .arg("version")
+        .assert()
+        .success()
+        .stdout(format!("claude-code-proxy {}\n", env!("CARGO_PKG_VERSION")))
+        .stderr("");
+    command()?
+        .args(["codex", "auth", "status"])
+        .assert()
+        .code(1)
+        .stdout("Not authenticated\n")
+        .stderr("");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn non_unicode_explicit_profile_rejects_serve_before_binding()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let temp = TempDir::new()?;
+    let profile = temp.path().join(OsStr::from_bytes(b"selected-\xff"));
+    // Keep an occupied loopback port so the baseline fails quickly if it
+    // reaches listener setup instead of rejecting the configuration.
+    let occupied = TcpListener::bind("127.0.0.1:0")?;
+    Command::cargo_bin("claude-code-proxy")?
+        .env_clear()
+        .envs([
+            ("HOME", temp.path()),
+            ("USERPROFILE", temp.path()),
+            ("XDG_CONFIG_HOME", temp.path()),
+            ("XDG_STATE_HOME", temp.path()),
+            ("CCP_CONFIG_DIR", &profile),
+        ])
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("CCP_BIND_ADDRESS", "127.0.0.1")
+        .args(["serve", "--no-monitor", "--port"])
+        .arg(occupied.local_addr()?.port().to_string())
+        .timeout(Duration::from_secs(5))
+        .assert()
+        .failure()
+        .stderr(contains("CCP_CONFIG_DIR is not valid UTF-8"))
+        .stdout("");
+    Ok(())
+}
+
+#[test]
+fn models_prints_only_codex_in_stable_order() -> Result<(), Box<dyn std::error::Error>> {
+    let mut previous = None;
+    for args in [&["models"][..], &["models", "--full"]] {
+        let output = Command::cargo_bin("claude-code-proxy")?
+            .args(args)
+            .output()?;
+        assert!(output.status.success());
+        let stdout = String::from_utf8(output.stdout)?;
+        let models = stdout.trim().strip_prefix("codex: ").unwrap();
+        assert_eq!(stdout.lines().count(), 1, "{stdout}");
+        let ids: Vec<_> = models.split(", ").collect();
+        assert!(ids.contains(&"gpt-6.1-terra"));
+        assert!(ids.contains(&"gpt-6.1-terra-fast"));
+        assert!(ids.contains(&"claude-sonnet-5"));
+        assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+        if let Some(previous) = previous.replace(stdout.clone()) {
+            assert_eq!(stdout, previous);
+        }
+    }
     Ok(())
 }
 
@@ -57,11 +131,11 @@ fn help_describes_visible_commands_and_hides_demo() -> Result<(), Box<dyn std::e
         "Start the proxy server and monitor",
         "List supported provider models",
         "Manage Codex authentication",
-        "Manage Kimi authentication",
-        "Manage Cursor authentication",
-        "Manage Grok authentication",
     ] {
         assert!(stdout.contains(description), "missing: {description}");
+    }
+    for command in ["kimi", "cursor", "grok", "opencode", "opencode-go"] {
+        assert!(!stdout.split_whitespace().any(|token| token == command));
     }
     assert!(!stdout.contains("demo"));
     assert!(!stdout.contains("mock data and no proxy server"));
@@ -79,40 +153,15 @@ fn invalid_command_exits_two() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
-fn unsupported_provider_auth_command_exits_two() -> Result<(), Box<dyn std::error::Error>> {
-    let mut cmd = Command::cargo_bin("claude-code-proxy")?;
-    cmd.args(["cursor", "auth", "device"]);
-    let output = cmd.output()?;
-    assert_eq!(output.status.code(), Some(2));
-    let out = String::from_utf8(output.stderr)?;
-    assert!(out.contains("not yet implemented") || out.contains("unsupported"));
-    Ok(())
-}
-
-#[test]
-fn provider_logout_without_auth_is_success() -> Result<(), Box<dyn std::error::Error>> {
-    let temp = TempDir::new()?;
-    let mut cmd = Command::cargo_bin("claude-code-proxy")?;
-    cmd.args(["kimi", "auth", "logout"]);
-    cmd.env("CCP_CONFIG_DIR", temp.path());
-    // Logout clears the legacy path as well as the primary credential path.
-    cmd.env("HOME", temp.path());
-    cmd.env("USERPROFILE", temp.path());
-    cmd.assert().success();
-    Ok(())
-}
-
-#[test]
-fn models_output_is_stable_order() -> Result<(), Box<dyn std::error::Error>> {
-    let mut cmd = Command::cargo_bin("claude-code-proxy")?;
-    cmd.args(["models", "--full"]);
-    let output = cmd.output()?;
-    let out = String::from_utf8(output.stdout)?;
-    let codex_pos = out.find("codex:").unwrap_or(0);
-    let kimi_pos = out.find("kimi:").unwrap_or(0);
-    let cursor_pos = out.find("cursor:").unwrap_or(0);
-    assert!(codex_pos < kimi_pos);
-    assert!(kimi_pos < cursor_pos);
+fn removed_provider_commands_are_unrecognized() -> Result<(), Box<dyn std::error::Error>> {
+    for name in ["kimi", "cursor", "grok", "opencode", "opencode-go"] {
+        Command::cargo_bin("claude-code-proxy")?
+            .args([name, "auth", "--help"])
+            .assert()
+            .failure()
+            .code(2)
+            .stderr(contains(format!("unrecognized subcommand '{name}'")));
+    }
     Ok(())
 }
 
@@ -128,11 +177,14 @@ impl Drop for ChildGuard {
 }
 
 #[cfg(unix)]
-fn wait_for_service(child: &mut ChildGuard) -> Result<TcpStream, Box<dyn std::error::Error>> {
+fn wait_for_service(
+    child: &mut ChildGuard,
+) -> Result<(TcpStream, Vec<serde_json::Value>), Box<dyn std::error::Error>> {
     let stderr = child.0.stderr.take().ok_or("missing service stderr")?;
     let (ready_tx, ready_rx) = mpsc::channel();
     let _ = thread::spawn(move || {
         let mut ready_tx = Some(ready_tx);
+        let mut startup_records = Vec::new();
         for line in BufReader::new(stderr).lines() {
             let Ok(line) = line else { break };
             let Ok(record) = serde_json::from_str::<serde_json::Value>(&line) else {
@@ -144,12 +196,14 @@ fn wait_for_service(child: &mut ChildGuard) -> Result<TcpStream, Box<dyn std::er
                     .and_then(|port| u16::try_from(port).ok())
                 && let Some(sender) = ready_tx.take()
             {
-                let _ = sender.send(port);
+                let _ = sender.send((port, std::mem::take(&mut startup_records)));
+            } else if ready_tx.is_some() {
+                startup_records.push(record);
             }
         }
     });
-    let port = ready_rx.recv_timeout(Duration::from_secs(15))?;
-    Ok(TcpStream::connect(("127.0.0.1", port))?)
+    let (port, records) = ready_rx.recv_timeout(Duration::from_secs(15))?;
+    Ok((TcpStream::connect(("127.0.0.1", port))?, records))
 }
 
 #[cfg(unix)]
@@ -194,18 +248,24 @@ fn plain_service_exits_on_second_signal(signal: &str) -> Result<(), Box<dyn std:
     });
 
     let config = TempDir::new()?;
-    let auth_dir = config.path().join("kimi");
+    let auth_dir = config.path().join("codex");
     std::fs::create_dir_all(&auth_dir)?;
     std::fs::write(
         auth_dir.join("auth.json"),
-        r#"{"access":"test","refresh":"test","expires":4102444800000,"scope":"openid","userId":"test"}"#,
+        r#"{"access":"test","refresh":"test","expires":4102444800000,"account_id":"acct_test"}"#,
     )?;
     let child = std::process::Command::new(env!("CARGO_BIN_EXE_claude-code-proxy"))
+        .env_clear()
         .args(["serve", "--no-monitor", "--port", "0"])
         .env("CCP_BIND_ADDRESS", "127.0.0.1")
         .env("CCP_LOG_STDERR", "1")
+        .env("HOME", config.path())
+        .env("USERPROFILE", config.path())
+        .env("XDG_CONFIG_HOME", config.path())
+        .env("XDG_STATE_HOME", config.path())
         .env("CCP_CONFIG_DIR", config.path())
-        .env("CCP_KIMI_BASE_URL", upstream_url)
+        .env("CCP_CODEX_BASE_URL", upstream_url)
+        .env("CCP_CODEX_TRANSPORT", "http")
         .env("NO_PROXY", "127.0.0.1,localhost")
         .env("no_proxy", "127.0.0.1,localhost")
         .stdin(Stdio::null())
@@ -213,8 +273,9 @@ fn plain_service_exits_on_second_signal(signal: &str) -> Result<(), Box<dyn std:
         .stderr(Stdio::piped())
         .spawn()?;
     let mut child = ChildGuard(child);
-    let mut downstream = wait_for_service(&mut child)?;
-    let body = br#"{"model":"kimi-for-coding","max_tokens":64,"messages":[{"role":"user","content":"hello"}]}"#;
+    let (mut downstream, _) = wait_for_service(&mut child)?;
+    let body =
+        br#"{"model":"gpt-5.5","max_tokens":64,"messages":[{"role":"user","content":"hello"}]}"#;
     write!(
         downstream,
         "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
@@ -247,18 +308,112 @@ fn plain_service_exits_on_second_sigterm() -> Result<(), Box<dyn std::error::Err
     plain_service_exits_on_second_signal("-TERM")
 }
 
+#[cfg(unix)]
 #[test]
-fn kimi_auth_status_reads_stored_auth() -> Result<(), Box<dyn std::error::Error>> {
-    let temp = TempDir::new()?;
-    let auth_dir = temp.path().join("kimi");
-    std::fs::create_dir_all(&auth_dir)?;
-    std::fs::write(
-        auth_dir.join("auth.json"),
-        r#"{"access":"a","refresh":"r","expires":4102444800000,"scope":"openid","userId":"u"}"#,
-    )?;
-    let mut cmd = Command::cargo_bin("claude-code-proxy")?;
-    cmd.args(["kimi", "auth", "status"]);
-    cmd.env("CCP_CONFIG_DIR", temp.path());
-    cmd.assert().success().stdout(contains("User: u"));
+fn legacy_alias_selection_warns_once_and_still_serves_codex()
+-> Result<(), Box<dyn std::error::Error>> {
+    for (file_alias, env_alias, warnings) in [
+        ("kimi", None, 1),
+        ("codex", Some("kimi"), 1),
+        ("kimi", Some("kimi"), 1),
+        ("kimi", Some("codex"), 0),
+        ("private-legacy-setting", None, 0),
+    ] {
+        use std::io::Read;
+        let dir = TempDir::new()?;
+        let config_path = dir.path().join("config.json");
+        // Retired backend sections are ignored even if they no longer match their old schema.
+        let config = serde_json::json!({
+            "aliasProvider": file_alias,
+            "kimi": {"baseUrl": {"retired": "private-backend-value"}},
+            "cursor": true,
+            "grok": 1,
+            "opencode": "private-key",
+            "codex": {"responsesApi": true}
+        });
+        let original = config.to_string();
+        std::fs::write(&config_path, &original)?;
+        let mut legacy_auth = Vec::new();
+        for root in [
+            dir.path().to_owned(),
+            dir.path().join(".config/claude-code-proxy"),
+        ] {
+            for provider in ["cursor", "grok", "kimi"] {
+                let path = root.join(provider).join("auth.json");
+                std::fs::create_dir_all(path.parent().unwrap())?;
+                let bytes =
+                    format!("{{\r\n  \"access\": \"synthetic-{provider}\"\r\n}}\n").into_bytes();
+                std::fs::write(&path, &bytes)?;
+                legacy_auth.push((path, bytes));
+            }
+        }
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_claude-code-proxy"));
+        cmd.env_clear()
+            .args(["serve", "--no-monitor", "--port", "0"])
+            .env("CCP_BIND_ADDRESS", "127.0.0.1")
+            .env("CCP_LOG_STDERR", "1")
+            .env("CCP_CODEX_BASE_URL", "http://127.0.0.1:1/responses")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        for key in [
+            "HOME",
+            "USERPROFILE",
+            "XDG_CONFIG_HOME",
+            "XDG_STATE_HOME",
+            "CCP_CONFIG_DIR",
+        ] {
+            cmd.env(key, dir.path());
+        }
+        if let Some(alias) = env_alias {
+            cmd.env("CCP_ALIAS_PROVIDER", alias);
+        }
+        let mut child = ChildGuard(cmd.spawn()?);
+        let (mut conn, records) = wait_for_service(&mut child)?;
+        let matching: Vec<_> = records
+            .iter()
+            .filter(|record| record["msg"] == "legacy_alias_provider_ignored")
+            .collect();
+        assert_eq!(matching.len(), warnings, "{records:?}");
+        for warning in matching {
+            assert_eq!(warning["level"], "warn");
+            for private in [
+                "kimi",
+                "private-legacy-setting",
+                "private-backend-value",
+                "private-key",
+            ] {
+                assert!(!warning.to_string().contains(private));
+            }
+        }
+        let payload = r#"{"model":"sonnet","messages":[{"role":"user","content":"hello"}]}"#;
+        let listen = conn.peer_addr()?;
+        conn.set_read_timeout(Some(Duration::from_secs(5)))?;
+        write!(
+            conn,
+            "POST /v1/messages/count_tokens HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+            payload.len()
+        )?;
+        let mut response = String::new();
+        conn.read_to_string(&mut response)?;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.contains("input_tokens"));
+        let mut native = TcpStream::connect(listen)?;
+        native.set_read_timeout(Some(Duration::from_secs(5)))?;
+        native.write_all(b"POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 1\r\n\r\n{")?;
+        let mut response = String::new();
+        native.read_to_string(&mut response)?;
+        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+        assert!(response.contains("invalid_json"));
+        assert_eq!(std::fs::read(config_path)?, original.as_bytes());
+        for (path, expected) in legacy_auth {
+            assert_eq!(
+                std::fs::read(&path)?,
+                expected,
+                "{} changed",
+                path.display()
+            );
+        }
+    }
     Ok(())
 }

@@ -11,7 +11,7 @@ use claude_code_proxy::providers::codex::{
     client::CodexHttpClient,
     translate::request::ResponsesRequest,
 };
-use claude_code_proxy::{MessagesRequest, Provider, RequestContext};
+use claude_code_proxy::{MessagesHandler, MessagesRequest, RequestContext};
 use futures_util::{SinkExt, StreamExt};
 use http_body_util::BodyExt;
 use serde_json::json;

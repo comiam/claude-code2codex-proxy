@@ -2,18 +2,16 @@ use claude_code_proxy::anthropic::{
     encode_sse_event, parse_sse_events, parse_sse_events_with_stats, schema::MessagesRequest,
 };
 use claude_code_proxy::auth::{AuthStorage, InMemoryAuthStore};
-use claude_code_proxy::config::{AliasProvider, load_config_for_env};
+use claude_code_proxy::config::load_config_for_env;
 use claude_code_proxy::logging::{create_logger, redact_value};
 use claude_code_proxy::paths::{self, DirResolverEnv};
 use claude_code_proxy::retry::{RETRY_INITIAL_DELAY_MS, RETRY_MAX_DELAY_MS, compute_backoff_delay};
 use claude_code_proxy::traffic::{
-    MAX_SSE_CAPTURE_BYTES, TrafficCaptureOptions, create_traffic_capture, redact_traffic,
-    sanitize_path_part, traffic_capture_enabled_for_env,
+    redact_traffic, sanitize_path_part, traffic_capture_enabled_for_env,
 };
 use serde_json::Map;
 use serde_json::json;
 use std::collections::HashMap;
-use std::env;
 use tempfile::TempDir;
 
 #[test]
@@ -96,6 +94,45 @@ fn path_resolvers_cover_platform_rules() {
 }
 
 #[test]
+fn xdg_config_dir_treats_empty_as_unset() {
+    let home = "/test/home";
+    for (xdg, override_dir, expected) in [
+        (None, None, "/test/home/.config/claude-code-proxy"),
+        (Some(""), None, "/test/home/.config/claude-code-proxy"),
+        (Some("/test/xdg"), None, "/test/xdg/claude-code-proxy"),
+        (Some("/test/xdg"), Some("/test/profile"), "/test/profile"),
+    ] {
+        let env = [("XDG_CONFIG_HOME", xdg), ("CCP_CONFIG_DIR", override_dir)]
+            .into_iter()
+            .filter_map(|(key, value)| Some((key.into(), value?.into())))
+            .collect();
+        assert_eq!(
+            paths::resolve_config_dir_for_env("linux", home, &env).to_str(),
+            Some(expected),
+        );
+    }
+}
+
+#[test]
+fn xdg_state_dir_treats_empty_as_unset() {
+    let home = "/test/home";
+    for (xdg, expected) in [
+        (None, "/test/home/.local/state/claude-code-proxy"),
+        (Some(""), "/test/home/.local/state/claude-code-proxy"),
+        (Some("/test/xdg"), "/test/xdg/claude-code-proxy"),
+    ] {
+        let env = xdg
+            .map(|dir| ("XDG_STATE_HOME".into(), dir.into()))
+            .into_iter()
+            .collect();
+        assert_eq!(
+            paths::resolve_state_dir_for_env("linux", home, &env).to_str(),
+            Some(expected),
+        );
+    }
+}
+
+#[test]
 fn logging_redaction_and_truncation() {
     let short =
         json!({"authorization": "abc", "visible": "x", "nested": {"set-cookie": "c", "v": "y"}});
@@ -156,52 +193,6 @@ fn traffic_capture_helpers() {
         assert!(!redacted.contains(secret));
     }
     assert!(redacted.contains("Bearer text is ordinary message content"));
-
-    unsafe {
-        env::set_var("CCP_TRAFFIC_LOG", "1");
-    }
-    let temp = TempDir::new().unwrap();
-    let capture = create_traffic_capture(TrafficCaptureOptions {
-        req_id: "req-1".into(),
-        session_id: None,
-        session_seq: Some(12),
-        provider: Some("codex".into()),
-        state_dir_override: Some(temp.path().to_path_buf()),
-    })
-    .expect("capture");
-
-    capture.write_text("020-note", "hello");
-    capture.write_json("030-req", &json!({"token":"abc"}));
-    let event = json!({"type":"response.completed","refresh_token":"secret"});
-    let mut stream_capture = capture.stream_capture();
-    for _ in 0..(MAX_SSE_CAPTURE_BYTES / 100 + 2) {
-        stream_capture.upstream_event(Some("response.completed"), &event);
-    }
-    assert!(claude_code_proxy::logging::flush_diagnostics(
-        std::time::Duration::from_secs(2)
-    ));
-    stream_capture.finish(&capture, json!({"kind":"test"}));
-    assert!(claude_code_proxy::logging::flush_diagnostics(
-        std::time::Duration::from_secs(2)
-    ));
-    let transcript = std::fs::read_to_string(
-        std::fs::read_dir(capture.root())
-            .unwrap()
-            .find_map(|entry| {
-                let path = entry.ok()?.path();
-                path.file_name()?
-                    .to_string_lossy()
-                    .ends_with("032-upstream-response-body.sse")
-                    .then_some(path)
-            })
-            .unwrap(),
-    )
-    .unwrap();
-    assert!(transcript.len() <= MAX_SSE_CAPTURE_BYTES);
-    assert!(!transcript.contains("secret"));
-    unsafe {
-        env::remove_var("CCP_TRAFFIC_LOG");
-    }
 }
 
 #[test]
@@ -243,24 +234,67 @@ fn config_env_precedence_and_defaults() {
     env.insert("PORT".to_string(), "19999".to_string());
     assert_eq!(load_config_for_env(&env).port, 19999);
 
-    env.insert("CCP_ALIAS_PROVIDER".to_string(), "kimi".to_string());
-    assert!(matches!(
-        load_config_for_env(&env).alias_provider,
-        AliasProvider::Kimi
-    ));
+    std::fs::write(
+        config.path().join("config.json"),
+        r#"{"port":18888,"bindAddress":"0.0.0.0"}"#,
+    )
+    .unwrap();
+    assert_eq!(load_config_for_env(&env).port, 19999);
+    assert_eq!(load_config_for_env(&env).bind_address, "0.0.0.0");
+    env.remove("PORT");
+    assert_eq!(load_config_for_env(&env).port, 18888);
 }
 
+#[cfg(unix)]
 #[test]
-fn alias_provider_has_expected_default() {
-    let config = TempDir::new().unwrap();
-    let env = HashMap::from([(
-        "CCP_CONFIG_DIR".to_string(),
-        config.path().to_string_lossy().into_owned(),
-    )]);
-    assert!(matches!(
-        load_config_for_env(&env).alias_provider,
-        AliasProvider::Codex
-    ));
+fn non_unicode_config_uses_fallbacks_but_proxy_validation_stays_strict() {
+    use assert_cmd::Command;
+    use claude_code_proxy::providers::codex::client::validate_proxy_environment;
+    use claude_code_proxy::{config, traffic};
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+    const CHILD: &str = "CCP_TEST_NON_UNICODE_CONFIG_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let cfg = config::load_config();
+        assert_eq!(cfg.port, 18888);
+        assert_eq!(
+            config::config_override_summary_lines(&cfg),
+            ["codex.fullLane (env)", "port: 18888"],
+        );
+        assert!(config::codex_full_lane());
+        assert!(traffic::traffic_capture_enabled());
+        assert_eq!(
+            validate_proxy_environment().unwrap_err().to_string(),
+            "invalid HTTPS_PROXY proxy URL",
+        );
+        return;
+    }
+
+    let temp = TempDir::new().unwrap();
+    std::fs::write(temp.path().join("config.json"), r#"{"port":18888}"#).unwrap();
+    let non_unicode = OsString::from_vec(vec![0xff]);
+    Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "non_unicode_config_uses_fallbacks_but_proxy_validation_stays_strict",
+        ])
+        .env_clear()
+        .envs([
+            ("HOME", temp.path()),
+            ("USERPROFILE", temp.path()),
+            ("XDG_CONFIG_HOME", temp.path()),
+            ("XDG_STATE_HOME", temp.path()),
+            ("CCP_CONFIG_DIR", temp.path()),
+        ])
+        .env(CHILD, "1")
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("PORT", &non_unicode)
+        .env("HTTPS_PROXY", &non_unicode)
+        .env("CCP_CODEX_FULL_LANE", "yes")
+        .env("CCP_TRAFFIC_LOG", "yes")
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("1 passed"));
 }
 
 #[test]

@@ -1,4 +1,3 @@
-use super::IncompleteResponsePolicy;
 use super::event::TranslationEvent;
 use super::finish::FinishMetadata;
 use super::reducer::map_codex_usage_to_anthropic;
@@ -47,13 +46,6 @@ impl LiveStreamTranslator {
         self.state = self.state.with_replay_budget(budget);
         self
     }
-    pub(crate) fn with_incomplete_response_policy(
-        mut self,
-        policy: IncompleteResponsePolicy,
-    ) -> Self {
-        self.state = self.state.with_incomplete_response_policy(policy);
-        self
-    }
     pub fn stage_capture(&mut self, enabled: bool) {
         self.capture_staged = enabled;
     }
@@ -72,6 +64,7 @@ impl LiveStreamTranslator {
     pub fn is_finished(&self) -> bool {
         self.state.is_finished()
     }
+    /// Whether output can commit live delivery, not whether it constitutes an answer.
     pub fn has_semantic_output(&self) -> bool {
         self.state.has_semantic_output()
     }
@@ -922,38 +915,9 @@ mod tests {
     }
 
     #[test]
-    fn standard_responses_policy_maps_max_output_tokens_to_message_stop() {
-        let mut translator = LiveStreamTranslator::new("msg_1", "gpt-5.6-luna")
-            .with_incomplete_response_policy(IncompleteResponsePolicy::AllowMaxOutputTokens)
-            .with_replay_budget(Some(4096));
-        let out = translator
-            .accept(
-                &json!({
-                    "type":"response.incomplete",
-                    "response": {
-                        "status":"incomplete",
-                        "error":null,
-                        "incomplete_details":{"reason":"max_output_tokens"},
-                        "usage":{"input_tokens":2,"output_tokens":8}
-                    }
-                }),
-                None,
-            )
-            .unwrap();
-        let out = String::from_utf8(out).unwrap();
-        assert!(out.contains(r#""stop_reason":"max_tokens""#));
-        assert!(out.contains(r#""output_tokens":8"#));
-        assert!(out.contains("event: message_stop"));
-        assert!(translator.is_finished());
-        let metadata = translator.finish_metadata().unwrap();
-        assert!(!metadata.stream_success && !metadata.continuation_eligible);
-    }
-
-    #[test]
-    fn standard_responses_policy_rejects_other_incomplete_reasons() {
+    fn live_translator_rejects_other_incomplete_reasons() {
         for reason in ["content_filter", "unknown"] {
-            let mut translator = LiveStreamTranslator::new("msg_1", "gpt-5.6-luna")
-                .with_incomplete_response_policy(IncompleteResponsePolicy::AllowMaxOutputTokens);
+            let mut translator = LiveStreamTranslator::new("msg_1", "gpt-5.6-luna");
             assert!(
                 translator
                     .accept(
@@ -1074,6 +1038,39 @@ mod tests {
     }
 
     #[test]
+    fn rejected_read_completion_does_not_close_tool_block() {
+        for arguments in ["{", "[]"] {
+            let mut translator =
+                LiveStreamTranslator::new("msg", "model").with_replay_budget(Some(1024));
+            let mut wire = translator.accept(&json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"fixture-read","name":"Read"}}), None).unwrap();
+            let error = translator
+                .accept(&json!({"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","arguments":arguments}}), None)
+                .unwrap_err();
+            assert!(matches!(error, LiveStreamError::LocalProtocol(_)));
+            assert!(error.as_str().starts_with("Completed Read tool arguments"));
+            wire.extend(translator.error_chunk(error.as_str(), "api_error", None));
+            assert!(translator.finish_metadata().is_none());
+
+            let events = parse_sse_events(&wire);
+            let kinds: Vec<_> = events.iter().map(|event| event.event.as_deref()).collect();
+            assert_eq!(
+                kinds,
+                [
+                    Some("message_start"),
+                    Some("content_block_start"),
+                    Some("error")
+                ]
+            );
+            let start: serde_json::Value = serde_json::from_str(&events[1].data).unwrap();
+            assert_eq!(start["content_block"]["type"], "tool_use");
+            assert_eq!(start["content_block"]["name"], "Read");
+            assert_eq!(start["content_block"]["input"], json!({}));
+            let failure: serde_json::Value = serde_json::from_str(&events[2].data).unwrap();
+            assert_eq!(failure["error"]["message"], error.as_str());
+        }
+    }
+
+    #[test]
     fn read_whitespace_waits_for_authoritative_completion() {
         let mut translator = LiveStreamTranslator::new("msg", "model");
         translator.accept(&json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"c","name":"Read"}}), None).unwrap();
@@ -1147,7 +1144,7 @@ mod tests {
                 "item": {
                     "type": "web_search_call",
                     "id": "ws_1",
-                    "action": {"query": "grok reasoning effort"}
+                    "action": {"query": "codex reasoning effort"}
                 }
             }),
             json!({
@@ -1382,7 +1379,7 @@ mod tests {
     }
 
     #[test]
-    fn signature_only_reasoning_is_semantic_output() {
+    fn signature_only_reasoning_can_commit_delivery() {
         let mut translator = LiveStreamTranslator::new("msg_1", "gpt-5.5");
         let mut out = Vec::new();
         for event in [

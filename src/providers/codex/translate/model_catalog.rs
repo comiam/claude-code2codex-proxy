@@ -73,7 +73,7 @@ fn catalog_path() -> Option<PathBuf> {
     Some(PathBuf::from(dir).join("models_cache.json"))
 }
 
-/// Slugs must not impersonate local aliases, tier suffixes or provider syntax.
+/// Slugs must not impersonate local aliases, tier suffixes or namespaced syntax.
 fn valid_slug(slug: &str) -> bool {
     !slug.is_empty()
         && slug.len() <= 128
@@ -84,7 +84,6 @@ fn valid_slug(slug: &str) -> bool {
         && !slug.ends_with("-fast")
         && !slug.ends_with("-ultrafast")
         && !crate::registry::is_anthropic_alias(slug)
-        && !crate::registry::is_cursor_model(slug)
 }
 
 /// Malformed entries are skipped; required metadata must not grant access by
@@ -209,8 +208,7 @@ mod tests {
             "gpt-test-ultrafast",
             "opus",
             "claude-sonnet-5",
-            "cursor",
-            "cursor:test",
+            "backend:test",
             "-test",
         ] {
             assert!(!valid_slug(slug), "{slug:?}");

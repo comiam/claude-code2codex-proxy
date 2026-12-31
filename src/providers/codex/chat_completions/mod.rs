@@ -110,6 +110,7 @@ async fn collect_body(
 ) -> Result<Vec<u8>, ChatError> {
     let mut stream = upstream.bytes_stream();
     let mut bytes = Vec::new();
+    let mut quota = ctx.map(|_| super::client::HttpQuotaObserver::new());
     let mut started = false;
     loop {
         match tokio::time::timeout(Duration::from_millis(idle_timeout_ms), stream.next()).await {
@@ -121,6 +122,9 @@ async fn collect_body(
                         monitor.generation_started(&ctx.req_id);
                     }
                     started = true;
+                }
+                if let Some(quota) = quota.as_mut() {
+                    quota.observe(&chunk);
                 }
                 bytes.extend_from_slice(&chunk);
                 if let Some(ctx) = ctx
@@ -158,24 +162,37 @@ fn codex_error_response(error: CodexError) -> Response {
     }
 }
 
-async fn upstream_error_response(upstream: reqwest::Response, idle_timeout_ms: u64) -> Response {
+async fn upstream_error_response(
+    mut upstream: reqwest::Response,
+    idle_timeout_ms: u64,
+) -> Response {
     let status = upstream.status();
     let retry_after = upstream.headers().get(http::header::RETRY_AFTER).cloned();
-    let bytes = match collect_body(upstream, idle_timeout_ms, None).await {
-        Ok(bytes) => bytes,
-        Err(error) => return error.response(),
-    };
+    let (bytes, incomplete) =
+        super::client::collect_standalone_http_rejection(&mut upstream, idle_timeout_ms, None)
+            .await;
     let message = serde_json::from_slice::<Value>(&bytes)
         .ok()
         .and_then(|value| {
-            value
-                .pointer("/error/message")
-                .or_else(|| value.get("message"))
-                .or_else(|| value.get("detail"))
-                .and_then(Value::as_str)
-                .map(str::to_string)
+            [
+                value.pointer("/error/message"),
+                value.get("message"),
+                value.pointer("/error/detail"),
+                value.get("detail"),
+            ]
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .find(|message| !message.is_empty())
+            .map(str::to_owned)
         })
-        .filter(|message| !message.is_empty())
+        .or_else(|| {
+            if incomplete {
+                super::events::first_event_failure(&bytes).map(|failure| failure.message)
+            } else {
+                None
+            }
+        })
         .unwrap_or_else(|| format!("Codex request failed with status {}", status.as_u16()));
     let kind = match status {
         StatusCode::UNAUTHORIZED => "authentication_error",
@@ -314,7 +331,19 @@ mod tests {
     }
 
     async fn mock_backend(
-        sse_body: &'static [u8],
+        sse_body: &[u8],
+    ) -> (ChatCompletionsBackend, tokio::task::JoinHandle<Value>) {
+        let mut response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nx-request-id: upstream-1\r\nconnection: close\r\n\r\n",
+            sse_body.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(sse_body);
+        mock_wire_backend(response).await
+    }
+
+    async fn mock_wire_backend(
+        response: Vec<u8>,
     ) -> (ChatCompletionsBackend, tokio::task::JoinHandle<Value>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -351,13 +380,9 @@ mod tests {
                 .windows(4)
                 .position(|window| window == b"\r\n\r\n")
                 .unwrap();
+            assert!(request.starts_with(b"POST /v1/responses HTTP/1.1\r\n"));
             let body: Value = serde_json::from_slice(&request[header_end + 4..]).unwrap();
-            let response = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nx-request-id: upstream-1\r\nconnection: close\r\n\r\n",
-                sse_body.len()
-            );
-            socket.write_all(response.as_bytes()).await.unwrap();
-            socket.write_all(sse_body).await.unwrap();
+            socket.write_all(&response).await.unwrap();
             body
         });
         let client = CodexHttpClient::new_for_test(
@@ -443,6 +468,186 @@ mod tests {
         assert!(body.contains(r#""prompt_tokens":3"#));
         assert!(body.ends_with("data: [DONE]\n\n"));
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn review_products_chat_recovers_snapshot_suffix_without_replay() {
+        use crate::anthropic::sse::{encode_sse_event, parse_sse_events};
+
+        let message = json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"déjà"}]});
+        let delta = json!({"type":"response.output_text.delta","output_index":1,"content_index":0,"delta":"dé"});
+        let created = json!({"type":"response.created","response":{"id":"resp_snapshot"}});
+        let text_done = json!({"type":"response.output_text.done","output_index":1,"content_index":0,"text":"déjà"});
+        let item_done = json!({"type":"response.output_item.done","output_index":1,"item":message});
+        let completed = json!({"type":"response.completed","response":{
+            "id":"resp_snapshot","status":"completed","output":[{"type":"reasoning"}, message],
+            "usage":{"input_tokens":3,"output_tokens":2}
+        }});
+        let mut completed_without_output = completed.clone();
+        completed_without_output["response"]
+            .as_object_mut()
+            .unwrap()
+            .remove("output");
+        for (events, expected, known_id) in [
+            (
+                vec![&delta, &text_done, &completed_without_output],
+                vec!["dé", "jà"],
+                false,
+            ),
+            (
+                vec![&delta, &item_done, &completed_without_output],
+                vec!["dé", "jà"],
+                false,
+            ),
+            (
+                vec![&delta, &text_done, &item_done, &completed],
+                vec!["dé", "jà"],
+                false,
+            ),
+            (vec![&delta, &created, &completed], vec!["dé", "jà"], false),
+            (vec![&created, &delta, &completed], vec!["dé", "jà"], true),
+            (vec![&completed], vec!["déjà"], true),
+        ] {
+            let sse: Vec<_> = events
+                .iter()
+                .flat_map(|event| encode_sse_event(None, &event.to_string()))
+                .collect();
+            for stream in [false, true] {
+                let (backend, server) = mock_backend(&sse).await;
+                let request = request::translate_request(json!({
+                    "model":"gpt-5.6-sol","messages":[{"role":"user","content":"hello"}],
+                    "stream":stream,"stream_options": if stream { json!({"include_usage":true}) } else { Value::Null }
+                })).unwrap();
+                let response = backend
+                    .handle(request, context(MonitorHandle::new(10)))
+                    .await;
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                if stream {
+                    let mut events = parse_sse_events(&body);
+                    assert_eq!(events.pop().unwrap().data, "[DONE]");
+                    assert!(events.iter().all(|event| event.data != "[DONE]"));
+                    let chunks: Vec<Value> = events
+                        .iter()
+                        .map(|event| serde_json::from_str(&event.data).unwrap())
+                        .collect();
+                    assert_eq!(chunks.len(), expected.len() + 2, "{chunks:?}");
+                    let id = chunks[0]["id"].as_str().unwrap();
+                    if known_id {
+                        assert_eq!(id, "chatcmpl-snapshot");
+                    } else {
+                        assert!(id.starts_with("chatcmpl-"));
+                        assert_ne!(id, "chatcmpl-snapshot");
+                    }
+                    assert!(chunks.iter().all(|chunk| chunk["id"] == id), "{chunks:?}");
+                    assert_eq!(
+                        chunks[0]["choices"][0]["delta"],
+                        json!({"role":"assistant"})
+                    );
+                    for (chunk, content) in chunks[1..chunks.len() - 1].iter().zip(&expected) {
+                        assert_eq!(chunk["choices"][0]["delta"], json!({"content":content}));
+                    }
+                    let terminal = chunks.last().unwrap();
+                    assert_eq!(terminal["choices"][0]["finish_reason"], "stop");
+                    assert_eq!(
+                        terminal["usage"],
+                        json!({"prompt_tokens":3,"completion_tokens":2,"total_tokens":5})
+                    );
+                } else {
+                    let value: Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(value["id"], "chatcmpl-snapshot");
+                    assert_eq!(value["choices"][0]["message"]["content"], "déjà");
+                    assert_eq!(value["usage"]["total_tokens"], 5);
+                }
+                server.await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_rejection_head_survives_truncated_body() {
+        let partial = r#"{"error":{"message":"partial-fixture-text""#;
+        let complete = r#"{"error":{"message":"Fixture rate limit"}}"#;
+        let detail = r#"{"status":429,"error":{"detail":"Fixture detail"}}"#;
+        let with_message = r#"{"error":{"message":"Fixture message","detail":"Fixture detail"}}"#;
+        let mismatch = r#"{"status":503,"error":{"message":"Fixture unavailable"}}"#;
+        let sse = concat!(
+            "data: {\"type\":\"error\",\"status\":429,\"message\":\"Fixture rate limit\"}\n\n",
+            "data: {\"type\":\"error\",\"message\":\"partial-fixture-text",
+        );
+        let fallback = "Codex request failed with status 429";
+        for (stream, content_type, body, expected) in [
+            (false, "application/json", partial, fallback),
+            (true, "application/json", partial, fallback),
+            (false, "application/json", mismatch, fallback),
+            (false, "application/json", complete, "Fixture rate limit"),
+            (false, "application/json", detail, "Fixture detail"),
+            (true, "application/json", detail, "Fixture detail"),
+            (false, "application/json", with_message, "Fixture message"),
+            (true, "text/event-stream", sse, "Fixture rate limit"),
+        ] {
+            let wire = format!(
+                "HTTP/1.1 429 Too Many Requests\r\ncontent-type: {content_type}\r\nset-cookie: fixture-private-cookie\r\nretry-after: 120\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len() + 50
+            );
+            let (backend, server) = mock_wire_backend(wire.into_bytes()).await;
+            let request = request::translate_request(json!({
+                "model":"gpt-5.6-sol",
+                "messages":[{"role":"user","content":"fixture"}],
+                "stream":stream,
+            }))
+            .unwrap();
+            let root = tempfile::tempdir().unwrap();
+            let writer = crate::logging::writer::FixtureWriter::new();
+            let _scope = writer.enter();
+            let mut ctx = context(MonitorHandle::new(10));
+            ctx.traffic = Some(Arc::new(crate::traffic::test_capture(
+                root.path().to_path_buf(),
+            )));
+            let response = backend.handle(request, ctx).await;
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(response.headers()[http::header::RETRY_AFTER], "120");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let json: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["error"]["type"], "rate_limit_error");
+            assert_eq!(json["error"]["message"], expected);
+            server.await.unwrap();
+            writer.flush();
+            let mut paths: Vec<_> = std::fs::read_dir(root.path())
+                .unwrap()
+                .map(|record| record.unwrap().path())
+                .collect();
+            paths.sort();
+            let filenames: Vec<_> = paths
+                .iter()
+                .map(|path| path.file_name().unwrap().to_str().unwrap())
+                .collect();
+            assert_eq!(
+                filenames,
+                [
+                    "000001-020-upstream-request.json",
+                    "000002-021-upstream-request-metadata.json",
+                    "000003-030-upstream-response-headers.json",
+                    "000004-capture-completion.json",
+                ]
+            );
+            let records: Vec<_> = paths
+                .iter()
+                .map(|path| std::fs::read_to_string(path).unwrap())
+                .collect();
+            assert!(records[2].contains("\"status\": 429"));
+            assert!(
+                records
+                    .iter()
+                    .all(|record| !record.contains("partial-fixture-text")
+                        && !record.contains("test-token")
+                        && !record.contains("fixture-private-cookie"))
+            );
+        }
     }
 
     #[test]

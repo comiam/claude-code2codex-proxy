@@ -2,7 +2,9 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
+use super::ContinuationOwner;
 use crate::anthropic::schema::MessagesRequest;
 use crate::anthropic::sse::encode_sse_event;
 use crate::traffic::TrafficCapture;
@@ -87,22 +89,63 @@ pub fn is_standalone_search_request(req: &MessagesRequest) -> bool {
         })
 }
 
+fn search_id(owner: Option<&ContinuationOwner>) -> String {
+    let (domain, session, child) = match owner {
+        Some(ContinuationOwner::Main(session)) => return session.clone(),
+        Some(ContinuationOwner::Agent(session, child)) => {
+            (b"agent".as_slice(), session, child.as_str())
+        }
+        Some(ContinuationOwner::Fork(session, label)) => (b"fork".as_slice(), session, *label),
+        None => return new_search_id(),
+    };
+    let mut digest = Sha256::new();
+    digest.update(b"ccp-codex-standalone-search-owner-v1");
+    for component in [domain, session.as_bytes(), child.as_bytes()] {
+        digest.update((component.len() as u64).to_be_bytes());
+        digest.update(component);
+    }
+    format!("search-owner-{:x}", digest.finalize())
+}
+
+fn new_search_id() -> String {
+    format!("search-{}", uuid::Uuid::new_v4())
+}
+
+/// Build a standalone search with the caller-supplied session ID, if any.
+///
+/// # Errors
+/// Returns an error when the request contains no text query.
 pub fn build_search_request(
     req: &MessagesRequest,
     model: &str,
     session_id: Option<&str>,
 ) -> Result<(SearchRequest, String), anyhow::Error> {
+    build_search_request_with_id(req, model, || {
+        session_id.map_or_else(new_search_id, str::to_owned)
+    })
+}
+
+pub(super) fn build_search_request_for_owner(
+    req: &MessagesRequest,
+    model: &str,
+    owner: Option<&ContinuationOwner>,
+) -> Result<(SearchRequest, String), anyhow::Error> {
+    build_search_request_with_id(req, model, || search_id(owner))
+}
+
+fn build_search_request_with_id(
+    req: &MessagesRequest,
+    model: &str,
+    id: impl FnOnce() -> String,
+) -> Result<(SearchRequest, String), anyhow::Error> {
     let query = extract_search_query(req)
         .ok_or_else(|| anyhow::anyhow!("web_search request does not contain a text query"))?;
     let input = search_input(req);
     let filters = search_filters(req);
-    let id = session_id
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("search-{}", uuid::Uuid::new_v4()));
 
     Ok((
         SearchRequest {
-            id,
+            id: id(),
             model: model.to_string(),
             reasoning: None,
             input,

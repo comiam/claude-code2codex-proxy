@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 use crate::anthropic::sse::parse_sse_events;
 use crate::config;
 use crate::provider::RequestContext;
+use crate::registry::normalize_incoming_model;
 use crate::traffic::{
     MAX_SSE_CAPTURE_BYTES, MAX_STREAM_CAPTURE_EVENT_BYTES, MAX_STREAM_CAPTURE_EVENTS,
     MAX_STREAM_CAPTURE_FRAME_BYTES,
@@ -20,10 +21,10 @@ use crate::traffic::{
 
 use super::client::{CodexError, CodexHttpClient};
 use super::translate::model_allowlist::{
-    MODEL_ALIASES, allowed_models_display, assert_allowed_model, full_lane_web_search_model,
-    service_tier_for_model, split_tier_suffix, uses_responses_lite_with_full_lane,
+    MODEL_ALIASES, ResolvedModel, allowed_models_display, apply_model_override,
+    assert_allowed_model, full_lane_web_search_model, service_tier_for_model, split_tier_suffix,
+    uses_responses_lite_with_full_lane,
 };
-use super::translate::request::ServiceTier;
 
 pub struct CodexNativeBackend {
     client: Arc<CodexHttpClient>,
@@ -96,9 +97,14 @@ pub fn validate_native_request_model(body: &Value) -> Result<String, Response> {
                 None,
             )
         })?;
-    let (resolved, _) = resolve_native_model(&requested);
-    if let Err(error) = assert_allowed_model(&resolved) {
-        return Err(openai_error(
+    validate_resolved_model(&requested, &resolve_native_model(&requested).model)?;
+    Ok(requested)
+}
+
+#[allow(clippy::result_large_err)]
+fn validate_resolved_model(requested: &str, model: &str) -> Result<(), Response> {
+    assert_allowed_model(model).map_err(|error| {
+        openai_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
             format!(
@@ -108,9 +114,8 @@ pub fn validate_native_request_model(body: &Value) -> Result<String, Response> {
             ),
             Some("model"),
             Some("model_not_supported"),
-        ));
-    }
-    Ok(requested)
+        )
+    })
 }
 
 #[allow(clippy::result_large_err)]
@@ -120,7 +125,14 @@ fn shape_native_request(body: &mut Value, full_lane: bool) -> Result<NativeResol
         .as_object_mut()
         .expect("validated native Responses body must be an object");
 
-    let (mut model, service_tier) = resolve_native_model(&requested);
+    let ResolvedModel {
+        mut model,
+        service_tier,
+    } = apply_model_override(
+        resolve_native_model(&requested),
+        config::codex_model().as_deref(),
+    );
+    validate_resolved_model(&requested, &model)?;
 
     let hosted_web_search = has_native_hosted_web_search(object);
     if hosted_web_search {
@@ -147,17 +159,21 @@ fn shape_native_request(body: &mut Value, full_lane: bool) -> Result<NativeResol
     })
 }
 
-fn resolve_native_model(requested: &str) -> (String, Option<ServiceTier>) {
-    let (requested, service_tier) = match split_tier_suffix(requested) {
+fn resolve_native_model(requested: &str) -> ResolvedModel {
+    let normalized = normalize_incoming_model(requested);
+    let (requested, service_tier) = match split_tier_suffix(&normalized) {
         Some((base, tier)) => (base, Some(tier)),
-        None => (requested, None),
+        None => (normalized.as_str(), None),
     };
     let model = MODEL_ALIASES
         .iter()
         .find(|(alias, _)| *alias == requested)
         .map(|(_, target)| *target)
         .unwrap_or(requested);
-    (model.to_string(), service_tier)
+    ResolvedModel {
+        model: model.to_string(),
+        service_tier,
+    }
 }
 
 fn has_native_hosted_web_search(object: &Map<String, Value>) -> bool {
@@ -461,6 +477,7 @@ impl NativeResponseObserver {
     }
 
     fn record_event(&mut self, event: Option<&str>, value: Value) {
+        super::rate_limits::record_event(&value);
         self.update_usage(&value);
         self.update_outcome(&value);
         let mut captured = value;
@@ -548,6 +565,9 @@ impl NativeResponseObserver {
         if !self.is_sse
             && let Ok(value) = serde_json::from_slice::<Value>(&self.raw)
         {
+            if outcome == "complete" && self.raw_truncated == 0 {
+                super::rate_limits::record_event(&value);
+            }
             self.update_usage(&value);
             self.update_outcome(&value);
             self.capture_event(value);
@@ -736,8 +756,34 @@ mod tests {
     }
 
     #[test]
+    fn sse_capture_respects_raw_byte_limit() {
+        let writer = crate::logging::writer::FixtureWriter::new();
+        let _scope = writer.enter();
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut context = observer_context();
+        context.traffic = Some(Arc::new(crate::traffic::test_capture(
+            temp.path().to_path_buf(),
+        )));
+        let mut observer =
+            NativeResponseObserver::new(context, true, NativeResponseOutcome::default());
+        let event = format!(
+            "data: {{\"type\":\"response.output_text.delta\",\"delta\":\"{}\"}}\n\n",
+            "x".repeat(2_000)
+        );
+        for _ in 0..=MAX_SSE_CAPTURE_BYTES / event.len() {
+            observer.observe(event.as_bytes());
+        }
+        assert_eq!(observer.raw.len(), MAX_SSE_CAPTURE_BYTES);
+        assert!(observer.raw_truncated > 0);
+        observer.finish("complete");
+        drop(observer);
+        writer.flush();
+    }
+
+    #[test]
     fn event_capture_obeys_count_limit() {
-        let writer = crate::logging::writer::pause_for_fixture();
+        let writer = crate::logging::writer::FixtureWriter::new();
+        let _scope = writer.enter();
         let temp = tempfile::TempDir::new().unwrap();
         let outcome = NativeResponseOutcome::default();
         let mut context = observer_context();
@@ -753,8 +799,8 @@ mod tests {
         assert_eq!(observer.captured_events_truncated, 10);
         observer.finish("complete");
         drop(observer);
-        drop(writer);
-        assert!(crate::logging::flush_diagnostics(Duration::from_secs(2)));
+
+        writer.flush();
         let marker = std::fs::read_dir(temp.path())
             .unwrap()
             .map(|entry| entry.unwrap().path())
@@ -806,6 +852,69 @@ mod tests {
             assert!(resolved.use_responses_lite);
             assert_eq!(body["model"], "gpt-6.1-terra");
             assert_eq!(body.get("service_tier").and_then(Value::as_str), tier);
+        }
+    }
+
+    #[test]
+    fn review_products_native_applies_validated_model_override() {
+        let dir = tempfile::tempdir().unwrap();
+        for (override_model, model, tier, lite) in [
+            (None, "gpt-6-astra", "ultrafast", true),
+            (Some("gpt-5.5"), "gpt-5.5", "priority", false),
+            (Some("gpt-6.1-sol-fast"), "gpt-6.1-sol", "priority", true),
+            (Some("gpt-6-luna-fast"), "gpt-6-luna", "priority", true),
+        ] {
+            let mut env = std::collections::HashMap::from([(
+                "CCP_CONFIG_DIR".into(),
+                dir.path().display().to_string(),
+            )]);
+            if let Some(model) = override_model {
+                env.insert("CCP_CODEX_MODEL".into(), model.into());
+            }
+            config::CodexRequestSettings::for_env(env).sync_scope(|| {
+                let request = json!({"model":"gpt-6-astra-ultrafast[1m]","input":"hello"});
+                let mut body = request.clone();
+                let resolved = shape_native_request(&mut body, false).unwrap();
+                assert_eq!(body["model"], model, "override {override_model:?}");
+                assert_eq!(resolved.model, model);
+                assert_eq!(body["service_tier"], tier);
+                assert_eq!(resolved.use_responses_lite, lite);
+
+                let mut explicit = request.clone();
+                explicit["service_tier"] = json!("flex");
+                shape_native_request(&mut explicit, false).unwrap();
+                assert_eq!(explicit["service_tier"], "flex");
+
+                if override_model == Some("gpt-6-luna-fast") {
+                    let mut search = request;
+                    search["tools"] = json!([{"type":"web_search"}]);
+                    let resolved = shape_native_request(&mut search, false).unwrap();
+                    assert_eq!(search["model"], "gpt-6-sol");
+                    assert_eq!(search["service_tier"], "priority");
+                    assert!(!resolved.use_responses_lite);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn review_products_native_rejects_unknown_request_or_override() {
+        let dir = tempfile::tempdir().unwrap();
+        for (requested, override_model) in [
+            ("synthetic-model[1m]", "gpt-5.5"),
+            ("gpt-6-luna-ultrafast", "gpt-5.5"),
+            ("gpt-5.5", "synthetic-model"),
+            ("gpt-5.5", "gpt-6-luna-ultrafast"),
+        ] {
+            config::CodexRequestSettings::for_env(std::collections::HashMap::from([
+                ("CCP_CONFIG_DIR".into(), dir.path().display().to_string()),
+                ("CCP_CODEX_MODEL".into(), override_model.into()),
+            ]))
+            .sync_scope(|| {
+                let mut body = json!({"model":requested,"input":"hello"});
+                let error = shape_native_request(&mut body, false).err().unwrap();
+                assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+            });
         }
     }
 

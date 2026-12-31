@@ -47,12 +47,7 @@ impl Review {
         identity: Option<&ConversationIdentity>,
     ) -> Option<Self> {
         let mode = body.server_tool_review?;
-        let trusted_session = match identity {
-            Some(ConversationIdentity::Main(session) | ConversationIdentity::Agent(session, _)) => {
-                Some(session.clone())
-            }
-            None => None,
-        };
+        let trusted_session = identity.map(|owner| owner.session_id().to_owned());
         Some(Self {
             mode,
             context: if mode == ServerToolReview::Check {
@@ -308,6 +303,63 @@ mod tests {
         ]}))
         .unwrap();
         assert!(transcript_context(&malformed).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn review_stream_timeout_reports_local_sse_failure_to_monitor() {
+        use http_body_util::BodyExt as _;
+        let monitor = crate::monitor::MonitorHandle::default();
+        let req_id = "review-timeout";
+        monitor.request_started(req_id, None, None, crate::monitor::EndpointKind::Messages);
+        let ctx = RequestContext {
+            req_id: req_id.into(),
+            session_id: None,
+            session_seq: None,
+            provider: "codex".into(),
+            traffic: None,
+            monitor: Some(monitor.clone()),
+        };
+        let mut bytes = encode_sse_event(Some("message_start"), r#"{"type":"message_start"}"#);
+        bytes.extend(encode_sse_event(Some("content_block_start"), r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"fixture","name":"example","input":{}}}"#));
+        let body = Body::from_stream(
+            futures_util::stream::iter([Ok::<_, std::io::Error>(Bytes::from(bytes))])
+                .chain(futures_util::stream::pending()),
+        );
+        let response = Review {
+            mode: ServerToolReview::Check,
+            context: String::new(),
+            trusted_session: None,
+        }
+        .stream(
+            Response::new(body),
+            Arc::new(CodexHttpClient::new_for_test(
+                reqwest::Client::builder().no_proxy().build().unwrap(),
+                "http://127.0.0.1:1/responses".into(),
+                1_000,
+                1_000,
+            )),
+            ctx,
+            ContinuationReservation::for_owner_turn(None, None),
+        );
+        let mut body = response.into_body();
+        let prefix = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(
+            parse_sse_events(&prefix)[0].event.as_deref(),
+            Some("message_start")
+        );
+        let tail = tokio::time::timeout(Duration::from_secs(120), body.collect())
+            .await
+            .unwrap()
+            .unwrap()
+            .to_bytes();
+        let events = parse_sse_events(&tail);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event.as_deref(), Some("error"));
+        monitor.request_completed(req_id, 200, None, None);
+        assert_eq!(
+            monitor.snapshot().recent[0].status,
+            crate::monitor::RequestStatus::Failed
+        );
     }
 
     #[tokio::test]
@@ -923,6 +975,9 @@ impl ReviewStream {
         self.held.clear();
         self.cleanup.abort();
         self.body = Body::empty().into_data_stream();
+        if let Some(monitor) = self.ctx.monitor.as_ref() {
+            monitor.stream_failed(&self.ctx.req_id, "Could not finish reviewing tool calls");
+        }
         encode_sse_event(Some("error"), r#"{"type":"error","error":{"type":"api_error","message":"Could not finish reviewing tool calls"}}"#).into()
     }
 }

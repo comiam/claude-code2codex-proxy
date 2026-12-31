@@ -13,6 +13,12 @@ pub enum ConversationIdentity {
 }
 
 impl ConversationIdentity {
+    pub(crate) fn session_id(&self) -> &str {
+        match self {
+            Self::Main(session) | Self::Agent(session, _) => session,
+        }
+    }
+
     pub fn from_headers(headers: &HeaderMap) -> Option<Self> {
         let session = read_identity_header(headers, CLAUDE_SESSION_HEADER);
         let agent = read_identity_header(headers, CLAUDE_AGENT_HEADER);

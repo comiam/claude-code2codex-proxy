@@ -10,19 +10,38 @@ pub struct DirResolverEnv {
 
 impl Default for DirResolverEnv {
     fn default() -> Self {
-        if let Some(resolver) = crate::config::captured_dir_resolver() {
-            return resolver;
-        }
+        crate::config::captured_dir_resolver()
+            .unwrap_or_else(|| Self::from_process_env(crate::config::collect_unicode_env()))
+    }
+}
+
+impl DirResolverEnv {
+    pub(crate) fn from_process_env(env: HashMap<String, String>) -> Self {
         Self {
             platform: std::env::consts::OS.into(),
-            env: std::env::vars().collect(),
+            env,
             home: std::env::var("HOME")
                 .or_else(|_| std::env::var("USERPROFILE"))
                 .unwrap_or_else(|_| "/".to_string()),
         }
     }
+
+    pub(crate) fn from_env(env: HashMap<String, String>) -> Self {
+        let home = env
+            .get("HOME")
+            .or_else(|| env.get("USERPROFILE"))
+            .cloned()
+            .unwrap_or_else(|| "/".to_string());
+        Self {
+            platform: std::env::consts::OS.into(),
+            env,
+            home,
+        }
+    }
 }
 
+/// Resolve a profile from the supplied textual environment. For process paths,
+/// use [`config_dir`], which also preserves an explicit non-Unicode override.
 pub fn resolve_config_dir(deps: &DirResolverEnv) -> PathBuf {
     if let Some(override_dir) = deps.env.get("CCP_CONFIG_DIR") {
         return Path::new(override_dir).to_path_buf();
@@ -41,12 +60,14 @@ pub fn resolve_config_dir(deps: &DirResolverEnv) -> PathBuf {
         return join_with_sep(&deps.home, &[".config", "claude-code-proxy"], false);
     }
 
-    let base = deps.env.get("XDG_CONFIG_HOME").cloned().unwrap_or_else(|| {
-        join_with_sep(&deps.home, &[".config"], false)
-            .to_string_lossy()
-            .into_owned()
-    });
-    join_with_sep(&base, &["claude-code-proxy"], false)
+    match deps
+        .env
+        .get("XDG_CONFIG_HOME")
+        .filter(|base| !base.is_empty())
+    {
+        Some(base) => join_with_sep(base, &["claude-code-proxy"], false),
+        None => join_with_sep(&deps.home, &[".config", "claude-code-proxy"], false),
+    }
 }
 
 pub fn resolve_state_dir(deps: &DirResolverEnv) -> PathBuf {
@@ -59,20 +80,33 @@ pub fn resolve_state_dir(deps: &DirResolverEnv) -> PathBuf {
         return join_with_sep(&local, &["claude-code-proxy"], true);
     }
 
-    let base = deps.env.get("XDG_STATE_HOME").cloned().unwrap_or_else(|| {
-        join_with_sep(&deps.home, &[".local", "state"], false)
-            .to_string_lossy()
-            .into_owned()
-    });
-    join_with_sep(&base, &["claude-code-proxy"], false)
+    match deps
+        .env
+        .get("XDG_STATE_HOME")
+        .filter(|base| !base.is_empty())
+    {
+        Some(base) => join_with_sep(base, &["claude-code-proxy"], false),
+        None => join_with_sep(&deps.home, &[".local", "state", "claude-code-proxy"], false),
+    }
 }
 
 pub fn legacy_config_dir(deps: &DirResolverEnv) -> PathBuf {
     join_with_sep(&deps.home, &[".config", "claude-code-proxy"], false)
 }
 
+/// The selected path, including an explicit non-Unicode override. Call
+/// [`validate_config_dir`] before using the profile for I/O.
 pub fn config_dir() -> PathBuf {
-    resolve_config_dir(&DirResolverEnv::default())
+    crate::config::config_profile().1
+}
+
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[error("CCP_CONFIG_DIR is not valid UTF-8")]
+pub(crate) struct InvalidConfigDir;
+
+pub fn validate_config_dir() -> anyhow::Result<()> {
+    config_dir().to_str().ok_or(InvalidConfigDir)?;
+    Ok(())
 }
 
 pub fn state_dir() -> PathBuf {
@@ -83,25 +117,12 @@ pub fn codex_auth_file(deps: &DirResolverEnv) -> PathBuf {
     resolve_config_dir(deps).join("codex").join("auth.json")
 }
 
-pub fn kimi_auth_file(deps: &DirResolverEnv) -> PathBuf {
-    resolve_config_dir(deps).join("kimi").join("auth.json")
-}
-
-pub fn cursor_auth_file(deps: &DirResolverEnv) -> PathBuf {
-    resolve_config_dir(deps).join("cursor").join("auth.json")
-}
-
-pub fn kimi_device_id_file(deps: &DirResolverEnv) -> PathBuf {
-    resolve_config_dir(deps).join("kimi").join("device_id")
-}
-
 pub fn log_file() -> PathBuf {
     resolve_state_dir(&DirResolverEnv::default()).join("proxy.log")
 }
 
 pub fn provider_auth_file(provider: &str) -> PathBuf {
-    let deps = DirResolverEnv::default();
-    resolve_config_dir(&deps).join(provider).join("auth.json")
+    config_dir().join(provider).join("auth.json")
 }
 
 pub fn provider_legacy_auth_file(provider: &str) -> PathBuf {

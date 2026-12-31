@@ -108,6 +108,21 @@ fn explicit_zero_reasoning_is_not_missing_usage() {
     }
 }
 
+#[test]
+fn replayed_quota_stays_on_its_response_not_the_global_meter() {
+    use claude_code_proxy::providers::codex::rate_limits;
+    for usage in all_usage(vec![
+        json!({"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":12}}}),
+        completed(json!({"input_tokens":9,"output_tokens":4})),
+    ]) {
+        assert_eq!(usage["codex_rate_limits"]["primary"]["used_percent"], 12.0);
+    }
+    assert!(
+        rate_limits::latest().is_none(),
+        "raw translation fixtures are not producers"
+    );
+}
+
 #[path = "support/proxy_speed.rs"]
 mod runtime_support;
 

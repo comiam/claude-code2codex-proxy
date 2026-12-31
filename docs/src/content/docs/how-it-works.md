@@ -3,15 +3,15 @@ title: How it works
 description: Follow authentication, routing, protocol translation, streaming, session state, and diagnostics through claude-code-proxy.
 ---
 
-claude-code-proxy exposes Anthropic Messages and optional OpenAI-compatible routes. Requests route by model ID and are translated to the provider's protocol. This fork supports compatibility only with Codex; other providers are available without guarantees and at your own risk.
+claude-code-proxy exposes Anthropic Messages and optional OpenAI-compatible routes. Codex is the only upstream.
 
 API client → local proxy → Codex Responses
 
 ## Anthropic requests
 
 1. Claude Code sends an Anthropic Messages request to `/v1/messages`.
-2. The registry normalizes a trailing `[1m]`, resolves aliases, and selects a provider from the model ID.
-3. The provider loads its proxy-owned credential and refreshes an expiring access token when needed.
+2. The registry normalizes a trailing `[1m]`, and resolves the requested Codex model or Claude alias.
+3. The proxy loads its own Codex credential and refreshes an expiring access token when needed.
 4. The request translator maps system content, user and assistant messages, images, tools, tool results, thinking controls, and output settings into the upstream shape.
 5. The upstream stream is reduced into typed text, thinking, tool, usage, and completion events.
 6. The proxy emits Anthropic SSE events or accumulates a non-streaming Anthropic response.
@@ -19,17 +19,15 @@ API client → local proxy → Codex Responses
 
 ## OpenAI-compatible requests
 
-Enable the OpenAI routes to use `/v1/chat/completions` or `/v1/responses`. The `model` field chooses Codex, Kimi, Grok, OpenCode Go, or Cursor in the same way it does on `/v1/messages`.
-
-Codex Responses requests go directly to the native Codex API. The proxy translates other OpenAI requests to the selected provider and returns either Chat Completions or Responses output. Streaming and non-streaming requests use the same translation rules, and unsupported fields return an error instead of being ignored.
+The optional `/v1/responses` route forwards native Codex Responses requests and returns native JSON or SSE. `/v1/chat/completions` translates the supported text-only Chat Completions subset to Codex and translates the response back. Images and audio transcriptions have separate opt-ins. See [HTTP API](reference/http-api.md).
 
 ## Authentication boundary
 
-Each provider login belongs to claude-code-proxy. The proxy does not read native Codex, Grok, or Cursor Agent credentials. Credentials live in the platform credential store described in [Files and storage](reference/files-and-storage.md). OpenCode Go instead uses the configured subscription API key. Incoming `ANTHROPIC_AUTH_TOKEN` values are accepted for client compatibility and are not used as upstream credentials.
+The proxy uses its own Codex login, not native Codex CLI credentials. Credentials live in the platform store described in [Files and storage](reference/files-and-storage.md). Incoming `ANTHROPIC_AUTH_TOKEN` values are accepted for client compatibility and are not used as upstream credentials.
 
-## Routing boundary
+## Model resolution
 
-Routing happens per request, not per server process or API surface. Codex IDs, Kimi IDs, Grok IDs, OpenCode Go IDs, Cursor prefixes, and configured Anthropic-style aliases can share one listener across `/v1/messages`, `/v1/chat/completions`, and `/v1/responses`. Unknown model IDs return HTTP 400 with the supported catalog.
+Registered Codex IDs and recognized Claude aliases resolve to Codex. The requested model is validated per request; unknown IDs return HTTP 400 with the supported catalog. Each API surface has its own supported fields and model constraints.
 
 ## Session state
 
@@ -37,6 +35,6 @@ Claude Code sends `x-claude-code-session-id` for monitor grouping and provider f
 
 ## Count tokens
 
-`POST /v1/messages/count_tokens` stays local and does not make an upstream request. Codex uses `o200k_base` for text plus estimates for images, encrypted reasoning, and protocol framing. Other providers use their own local estimators. The result supports Claude Code's compaction decisions but is not a provider billing count.
+`POST /v1/messages/count_tokens` stays local and does not make an upstream request. Codex uses `o200k_base` for text plus estimates for images, encrypted reasoning, and protocol framing. The result supports Claude Code's compaction decisions but is not a provider billing count.
 
 See [HTTP API](reference/http-api.md) for route contracts and [Compatibility and limitations](reference/compatibility-and-limitations.md) for translation boundaries.

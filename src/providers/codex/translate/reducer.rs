@@ -1,4 +1,3 @@
-use super::IncompleteResponsePolicy;
 use super::event::TranslationEvent;
 pub use super::finish::FinishMetadata;
 use super::request::ResponsesInputItem;
@@ -197,21 +196,12 @@ pub enum ReducerEvent {
 pub fn finish_metadata_from_upstream(
     input: &[u8],
 ) -> Result<Option<FinishMetadata>, UpstreamStreamError> {
-    translate_upstream_bytes_with_policy(input, IncompleteResponsePolicy::Error)
-        .map(|(_, finish)| finish)
+    translate_upstream_bytes_with_request_id(input, None).map(|(_, finish)| finish)
 }
 
 #[allow(clippy::result_large_err)]
 pub fn reduce_upstream_bytes(input: &[u8]) -> Result<Vec<ReducerEvent>, UpstreamStreamError> {
-    reduce_upstream_bytes_with_policy(input, IncompleteResponsePolicy::Error)
-}
-
-#[allow(clippy::result_large_err)]
-pub(crate) fn reduce_upstream_bytes_with_policy(
-    input: &[u8],
-    policy: IncompleteResponsePolicy,
-) -> Result<Vec<ReducerEvent>, UpstreamStreamError> {
-    let (events, metadata) = translate_upstream_bytes_with_policy(input, policy)?;
+    let (events, metadata) = translate_upstream_bytes_with_request_id(input, None)?;
     Ok(events
         .into_iter()
         .filter_map(|event| project_legacy(event, metadata.as_ref()))
@@ -219,24 +209,13 @@ pub(crate) fn reduce_upstream_bytes_with_policy(
 }
 
 #[allow(clippy::result_large_err)]
-pub(crate) fn translate_upstream_bytes_with_policy(
-    input: &[u8],
-    policy: IncompleteResponsePolicy,
-) -> Result<(Vec<TranslationEvent>, Option<FinishMetadata>), UpstreamStreamError> {
-    translate_upstream_bytes_with_request_id(input, policy, None)
-}
-
-#[allow(clippy::result_large_err)]
 pub(crate) fn translate_upstream_bytes_with_request_id(
     input: &[u8],
-    policy: IncompleteResponsePolicy,
     req_id: Option<&str>,
 ) -> Result<(Vec<TranslationEvent>, Option<FinishMetadata>), UpstreamStreamError> {
     // The buffered facade already owns the complete response. Canonical replay
     // still has the same bounded optional ledger as the live path.
-    let mut state = ResponseState::new()
-        .with_incomplete_response_policy(policy)
-        .with_replay_budget(Some(8 * 1024 * 1024));
+    let mut state = ResponseState::new().with_replay_budget(Some(8 * 1024 * 1024));
     if let Some(req_id) = req_id {
         state.set_request_id(req_id);
     }
@@ -264,7 +243,6 @@ pub(crate) fn translate_upstream_bytes_with_request_id(
         diagnostics.last_event_type = payload["type"].as_str().map(str::to_owned);
         diagnostics.saw_terminal_event |=
             crate::providers::codex::events::event_is_terminal(&payload);
-        crate::providers::codex::rate_limits::record_event(&payload);
         match state.accept(&payload) {
             Ok(events) => out.extend(events),
             Err(error) => {
@@ -1048,59 +1026,25 @@ mod tests {
     }
 
     #[test]
-    fn standard_responses_policy_maps_max_output_tokens_to_finish() {
-        let upstream = sse(
-            "response.incomplete",
-            json!({"response":{"id":"resp_1","status":"incomplete","error":null,"incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":2,"output_tokens":8}}}),
-        );
-        let out = reduce_upstream_bytes_with_policy(
-            upstream.as_bytes(),
-            IncompleteResponsePolicy::AllowMaxOutputTokens,
-        )
-        .unwrap();
-        let Some(ReducerEvent::Finish {
-            stop_reason,
-            terminal_type,
-            continuation_eligible,
-            usage,
-            ..
-        }) = out.last()
-        else {
-            panic!("expected Finish");
-        };
-        assert_eq!(*stop_reason, STOP_MAX_TOKENS);
-        assert_eq!(terminal_type, TERM_INCOMPLETE);
-        assert!(!continuation_eligible);
-        assert_eq!(
-            usage.as_ref().and_then(|usage| usage.output_tokens),
-            Some(8)
-        );
-    }
-
-    #[test]
-    fn standard_responses_policy_rejects_a_second_terminal_event() {
+    fn codex_rejects_a_second_terminal_event() {
         let upstream = format!(
             "{}{}",
             sse(
-                "response.incomplete",
-                json!({"response":{"id":"resp_1","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{}}}),
+                "response.completed",
+                json!({"response":{"id":"resp_1","status":"completed","usage":{}}}),
             ),
             sse(
                 "response.completed",
                 json!({"response":{"id":"resp_1","status":"completed","usage":{}}}),
             ),
         );
-        let err = reduce_upstream_bytes_with_policy(
-            upstream.as_bytes(),
-            IncompleteResponsePolicy::AllowMaxOutputTokens,
-        )
-        .unwrap_err();
+        let err = reduce_upstream_bytes(upstream.as_bytes()).unwrap_err();
         assert_eq!(err.kind, UpstreamErrorKind::Transient);
         assert!(err.message.contains("multiple terminal"));
     }
 
     #[test]
-    fn standard_responses_policy_rejects_content_after_terminal() {
+    fn codex_rejects_content_after_terminal() {
         let trailing_events = [
             (
                 "response.output_text.delta",
@@ -1119,16 +1063,12 @@ mod tests {
             let upstream = format!(
                 "{}{}",
                 sse(
-                    "response.incomplete",
-                    json!({"response":{"id":"resp_1","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{}}}),
+                    "response.completed",
+                    json!({"response":{"id":"resp_1","status":"completed","usage":{}}}),
                 ),
                 sse(event_type, payload),
             );
-            let err = reduce_upstream_bytes_with_policy(
-                upstream.as_bytes(),
-                IncompleteResponsePolicy::AllowMaxOutputTokens,
-            )
-            .unwrap_err();
+            let err = reduce_upstream_bytes(upstream.as_bytes()).unwrap_err();
 
             assert_eq!(err.kind, UpstreamErrorKind::Transient);
             assert!(err.message.contains("after the terminal"));
@@ -1172,44 +1112,6 @@ mod tests {
             panic!("expected Finish");
         };
         assert_eq!(*stop_reason, STOP_END_TURN);
-    }
-
-    #[test]
-    fn standard_responses_max_tokens_takes_priority_over_tool_use() {
-        let upstream = format!(
-            "{}{}{}{}",
-            sse(
-                "response.output_item.added",
-                json!({
-                    "output_index":0,
-                    "item":{"type":"function_call","call_id":"call_1","name":"Read"}
-                }),
-            ),
-            sse(
-                "response.function_call_arguments.delta",
-                json!({"output_index":0,"delta":"{}"}),
-            ),
-            sse(
-                "response.output_item.done",
-                json!({
-                    "output_index":0,
-                    "item":{"type":"function_call","call_id":"call_1","name":"Read","arguments":"{}"}
-                }),
-            ),
-            sse(
-                "response.incomplete",
-                json!({"response":{"id":"resp_1","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{}}}),
-            ),
-        );
-        let out = reduce_upstream_bytes_with_policy(
-            upstream.as_bytes(),
-            IncompleteResponsePolicy::AllowMaxOutputTokens,
-        )
-        .unwrap();
-        let Some(ReducerEvent::Finish { stop_reason, .. }) = out.last() else {
-            panic!("expected Finish");
-        };
-        assert_eq!(*stop_reason, STOP_MAX_TOKENS);
     }
 
     #[test]

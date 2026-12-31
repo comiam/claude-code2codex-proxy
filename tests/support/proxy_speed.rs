@@ -28,7 +28,6 @@ impl Proxy {
             .env("XDG_CONFIG_HOME", root.path())
             .env("XDG_STATE_HOME", root.path())
             .env("CCP_CONFIG_DIR", root.path())
-            .env("CCP_ALIAS_PROVIDER", "codex")
             .env("CCP_BIND_ADDRESS", "127.0.0.1")
             .env("CCP_LOG_STDERR", "1")
             .env("CCP_CODEX_BASE_URL", upstream)

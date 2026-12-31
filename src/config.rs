@@ -7,26 +7,11 @@ use std::sync::Arc;
 
 use crate::paths;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AliasProvider {
-    Codex,
-    Kimi,
-}
-
-impl AliasProvider {
-    pub fn as_str(&self) -> &str {
-        match self {
-            AliasProvider::Codex => "codex",
-            AliasProvider::Kimi => "kimi",
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct LoadedConfig {
     pub bind_address: String,
     pub port: u16,
-    pub alias_provider: AliasProvider,
+    pub(crate) ignored_legacy_alias_provider: bool,
     pub log_verbose: bool,
     pub log_stderr: bool,
     pub config_dir: PathBuf,
@@ -42,11 +27,7 @@ struct FileConfig {
     #[serde(rename = "autoReviewModel")]
     pub auto_review_model: Option<String>,
     pub log: Option<FileLog>,
-    pub kimi: Option<KimiConfig>,
     pub codex: Option<CodexConfig>,
-    pub cursor: Option<CursorConfig>,
-    pub grok: Option<GrokConfig>,
-    pub opencode: Option<OpenCodeConfig>,
 }
 
 #[derive(Deserialize, Clone)]
@@ -97,57 +78,15 @@ struct CodexConfig {
     pub header_timeout_ms: Option<u64>,
 }
 
-#[derive(Deserialize, Clone)]
-struct CursorConfig {
-    #[serde(rename = "baseUrl")]
-    pub base_url: Option<String>,
-    #[serde(rename = "clientVersion")]
-    pub client_version: Option<String>,
-    #[serde(rename = "agentBundle")]
-    pub agent_bundle: Option<String>,
-}
-
-#[derive(Deserialize, Clone)]
-struct KimiConfig {
-    #[serde(rename = "userAgent")]
-    pub user_agent: Option<String>,
-    #[serde(rename = "oauthHost")]
-    pub oauth_host: Option<String>,
-    #[serde(rename = "baseUrl")]
-    pub base_url: Option<String>,
-}
-
-#[derive(Deserialize, Clone)]
-struct GrokConfig {
-    #[serde(rename = "baseUrl")]
-    pub base_url: Option<String>,
-    #[serde(rename = "clientVersion")]
-    pub client_version: Option<String>,
-}
-
-#[derive(Deserialize, Clone)]
-struct OpenCodeConfig {
-    #[serde(rename = "apiKey")]
-    pub api_key: Option<String>,
-    #[serde(rename = "baseUrl")]
-    pub base_url: Option<String>,
-}
-
 #[derive(Deserialize)]
 struct FileLog {
     pub verbose: Option<bool>,
     pub stderr: Option<bool>,
 }
 
-fn parse_alias(raw: &str) -> Option<AliasProvider> {
-    match raw {
-        "codex" => Some(AliasProvider::Codex),
-        "kimi" => Some(AliasProvider::Kimi),
-        _ => None,
-    }
-}
-
 fn read_file_config(config_dir: &Path) -> Option<FileConfig> {
+    // A non-Unicode override remains the selected path but is not used for I/O.
+    config_dir.to_str()?;
     let path = config_dir.join("config.json");
     crate::providers::codex::performance::record(|m, _| m.config_reads += 1);
     let raw = fs::read_to_string(path).ok()?;
@@ -155,27 +94,67 @@ fn read_file_config(config_dir: &Path) -> Option<FileConfig> {
     serde_json::from_str(&raw).ok()
 }
 
+/// Collect only Unicode configuration entries. Strict proxy settings use their
+/// own raw environment lookup to distinguish missing and non-Unicode values.
+pub(crate) fn collect_unicode_env() -> HashMap<String, String> {
+    collect_profile_env().0
+}
+
+fn collect_profile_env() -> (HashMap<String, String>, Option<PathBuf>) {
+    // Capture explicit non-Unicode profile selection in the same pass as the
+    // textual settings. Do not treat it as missing or substitute a lossy path.
+    let mut invalid_config_dir = None;
+    let env = std::env::vars_os()
+        .filter_map(|(key, value)| {
+            let key = key.into_string().ok()?;
+            match value.into_string() {
+                Ok(value) => Some((key, value)),
+                Err(value) => {
+                    if key == "CCP_CONFIG_DIR" {
+                        invalid_config_dir = Some(PathBuf::from(value));
+                    }
+                    None
+                }
+            }
+        })
+        .collect();
+    (env, invalid_config_dir)
+}
+
+fn process_config_profile() -> (paths::DirResolverEnv, PathBuf) {
+    let (env, invalid_config_dir) = collect_profile_env();
+    let resolver = paths::DirResolverEnv::from_process_env(env);
+    resolve_config_profile(resolver, invalid_config_dir)
+}
+
+fn resolve_config_profile(
+    resolver: paths::DirResolverEnv,
+    invalid_config_dir: Option<PathBuf>,
+) -> (paths::DirResolverEnv, PathBuf) {
+    let config_dir = invalid_config_dir.unwrap_or_else(|| paths::resolve_config_dir(&resolver));
+    (resolver, config_dir)
+}
+
+pub(crate) fn config_profile() -> (paths::DirResolverEnv, PathBuf) {
+    captured_request_settings().map_or_else(process_config_profile, |settings| {
+        (
+            settings.directories.clone(),
+            settings.loaded.config_dir.clone(),
+        )
+    })
+}
+
 pub fn load_config() -> LoadedConfig {
     if let Some(settings) = captured_request_settings() {
         return settings.loaded.clone();
     }
-    let env = paths::DirResolverEnv::default();
-    let config_dir = paths::resolve_config_dir(&env);
-    load_config_from_env(&env.env, config_dir)
+    let (resolver, config_dir) = process_config_profile();
+    load_config_from_env(&resolver.env, config_dir)
 }
 
 pub fn load_config_for_env(env: &HashMap<String, String>) -> LoadedConfig {
-    let home = env
-        .get("HOME")
-        .or_else(|| env.get("USERPROFILE"))
-        .cloned()
-        .unwrap_or_else(|| "/".to_string());
-    let resolver_env = paths::DirResolverEnv {
-        platform: std::env::consts::OS.to_string(),
-        env: env.clone(),
-        home,
-    };
-    let config_dir = paths::resolve_config_dir(&resolver_env);
+    let resolver = paths::DirResolverEnv::from_env(env.clone());
+    let config_dir = paths::resolve_config_dir(&resolver);
     load_config_from_env(env, config_dir)
 }
 
@@ -192,7 +171,7 @@ fn resolve_loaded_config(
     let mut out = LoadedConfig {
         bind_address: "127.0.0.1".to_string(),
         port: 18765,
-        alias_provider: AliasProvider::Codex,
+        ignored_legacy_alias_provider: false,
         log_verbose: false,
         log_stderr: false,
         config_dir: config_dir.clone(),
@@ -204,17 +183,11 @@ fn resolve_loaded_config(
         out.bind_address = bind_address;
     }
 
-    if let Some(raw) = env.get("CCP_ALIAS_PROVIDER") {
-        if let Some(alias) = parse_alias(raw) {
-            out.alias_provider = alias;
-        }
-    } else if let Some(alias_provider) = file
-        .as_ref()
-        .and_then(|f| f.alias_provider.as_deref())
-        .and_then(parse_alias)
-    {
-        out.alias_provider = alias_provider;
-    }
+    out.ignored_legacy_alias_provider = env
+        .get("CCP_ALIAS_PROVIDER")
+        .map(String::as_str)
+        .or_else(|| file.and_then(|file| file.alias_provider.as_deref()))
+        == Some("kimi");
 
     if let Some(raw) = env.get("PORT") {
         if let Ok(port) = raw.parse::<u16>() {
@@ -257,12 +230,12 @@ pub fn bind_address() -> String {
     load_config().bind_address
 }
 
-pub fn alias_provider() -> AliasProvider {
-    load_config().alias_provider
-}
-
 pub fn log_verbose() -> bool {
     load_config().log_verbose
+}
+
+pub fn is_verbose() -> bool {
+    log_verbose()
 }
 
 pub fn log_stderr() -> bool {
@@ -271,16 +244,13 @@ pub fn log_stderr() -> bool {
 
 pub fn config_override_summary_lines(cfg: &LoadedConfig) -> Vec<String> {
     let file = read_file_config(&cfg.config_dir);
-    let env: HashMap<_, _> = std::env::vars().collect();
+    let env = collect_unicode_env();
     let mut out = Vec::new();
     if env.contains_key("CCP_BIND_ADDRESS") {
         out.push("bindAddress (env)".to_string());
     }
     if env.contains_key("PORT") {
         out.push("port (env)".to_string());
-    }
-    if env.contains_key("CCP_ALIAS_PROVIDER") {
-        out.push("aliasProvider (env)".to_string());
     }
     if env.contains_key("CCP_LOG_VERBOSE") {
         out.push("log.verbose (env)".to_string());
@@ -302,35 +272,6 @@ pub fn config_override_summary_lines(cfg: &LoadedConfig) -> Vec<String> {
     }
     if env.contains_key("CCP_CODEX_TRANSCRIPTIONS_API") {
         out.push("codex.transcriptionsApi (env)".to_string());
-    }
-    if env.contains_key("CCP_KIMI_OAUTH_HOST") {
-        out.push("kimi.oauthHost (env)".to_string());
-    }
-    if env.contains_key("CCP_KIMI_BASE_URL") {
-        out.push("kimi.baseUrl (env)".to_string());
-    }
-    if env.contains_key("CCP_CURSOR_BASE_URL") {
-        out.push("cursor.baseUrl (env)".to_string());
-    }
-    if env.contains_key("CCP_CURSOR_CLIENT_VERSION") {
-        out.push("cursor.clientVersion (env)".to_string());
-    }
-    if env.contains_key("CCP_KIMI_USER_AGENT") {
-        out.push("kimi.userAgent (env)".to_string());
-    }
-    if env.contains_key("CCP_GROK_BASE_URL") {
-        out.push("grok.baseUrl (env)".to_string());
-    }
-    if env.contains_key("CCP_GROK_CLIENT_VERSION") {
-        out.push("grok.clientVersion (env)".to_string());
-    }
-    if env.contains_key("CCP_OPENCODE_API_KEY") {
-        out.push("opencode.apiKey (env)".to_string());
-    } else if env.contains_key("OPENCODE_API_KEY") {
-        out.push("opencode.apiKey (OpenCode env)".to_string());
-    }
-    if env.contains_key("CCP_OPENCODE_BASE_URL") {
-        out.push("opencode.baseUrl (env)".to_string());
     }
     if env
         .get("CCP_CODEX_REASONING_SUMMARY")
@@ -354,9 +295,6 @@ pub fn config_override_summary_lines(cfg: &LoadedConfig) -> Vec<String> {
         if let Some(p) = file_cfg.port {
             out.push(format!("port: {p}"));
         }
-        if let Some(alias) = file_cfg.alias_provider {
-            out.push(format!("aliasProvider: {alias}"));
-        }
         if file_cfg
             .auto_review_model
             .is_some_and(|model| !model.is_empty())
@@ -369,14 +307,6 @@ pub fn config_override_summary_lines(cfg: &LoadedConfig) -> Vec<String> {
             }
             if let Some(v) = log.stderr {
                 out.push(format!("log.stderr: {v}"));
-            }
-        }
-        if let Some(opencode) = file_cfg.opencode {
-            if opencode.api_key.is_some_and(|raw| !raw.is_empty()) {
-                out.push("opencode.apiKey (config)".to_string());
-            }
-            if let Some(url) = opencode.base_url.filter(|raw| !raw.is_empty()) {
-                out.push(format!("opencode.baseUrl: {url}"));
             }
         }
         if let Some(codex) = file_cfg.codex {
@@ -410,257 +340,6 @@ pub fn config_override_summary_lines(cfg: &LoadedConfig) -> Vec<String> {
         }
     }
     out
-}
-
-pub fn grok_base_url() -> String {
-    let env: HashMap<_, _> = std::env::vars().collect();
-    if let Some(raw) = env.get("CCP_GROK_BASE_URL") {
-        return raw.clone();
-    }
-    if let Some(grok) = read_file_config(&paths::config_dir()).and_then(|f| f.grok)
-        && let Some(url) = grok.base_url
-    {
-        return url;
-    }
-    "https://cli-chat-proxy.grok.com/v1".to_string()
-}
-
-pub fn grok_client_version() -> String {
-    let env: HashMap<_, _> = std::env::vars().collect();
-    if let Some(raw) = env.get("CCP_GROK_CLIENT_VERSION") {
-        return raw.clone();
-    }
-    if let Some(grok) = read_file_config(&paths::config_dir()).and_then(|f| f.grok)
-        && let Some(version) = grok.client_version
-    {
-        return version;
-    }
-    "1.0.13".to_string()
-}
-
-// ---------------------------------------------------------------------------
-// Grok tool-image policy (CCP_GROK_TOOL_IMAGE)
-// ---------------------------------------------------------------------------
-
-/// How the Grok translator treats Anthropic `image` blocks (tool results and
-/// top-level user messages). `omit` is the safe default: degrade to the L1
-/// placeholder string. `reattach` keeps the placeholder in the tool output and
-/// additionally appends a user message carrying the images as `input_image`
-/// data URLs. `inline` sends the tool output itself as an array of
-/// `input_text` + `input_image` parts (string-only outputs still serialize as
-/// plain strings). `reject` restores the pre-L1 hard error.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GrokToolImageMode {
-    Omit,
-    Reattach,
-    Inline,
-    Reject,
-}
-
-pub fn parse_grok_tool_image_mode(raw: Option<&str>) -> GrokToolImageMode {
-    match raw.map(str::trim) {
-        Some("reattach") => GrokToolImageMode::Reattach,
-        Some("inline") => GrokToolImageMode::Inline,
-        Some("reject") => GrokToolImageMode::Reject,
-        // Any unknown/empty value degrades to the safe default.
-        _ => GrokToolImageMode::Omit,
-    }
-}
-
-pub fn grok_tool_image_mode() -> GrokToolImageMode {
-    parse_grok_tool_image_mode(std::env::var("CCP_GROK_TOOL_IMAGE").ok().as_deref())
-}
-
-/// Warn once at startup when an unknown mode was requested. Called from the
-/// Grok provider constructor rather than per request.
-pub fn warn_grok_tool_image_mode_once(log: &crate::logging::Logger) {
-    match std::env::var("CCP_GROK_TOOL_IMAGE")
-        .ok()
-        .as_deref()
-        .map(str::trim)
-    {
-        Some(other) if !matches!(other, "" | "omit" | "reattach" | "inline" | "reject") => {
-            let mut fields = serde_json::Map::new();
-            fields.insert(
-                "value".to_string(),
-                serde_json::Value::String(other.to_string()),
-            );
-            log.warn(
-                "unrecognized CCP_GROK_TOOL_IMAGE value; falling back to omit",
-                Some(fields),
-            );
-        }
-        _ => {}
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Grok hosted-search policy (CCP_GROK_HOSTED_SEARCH)
-// ---------------------------------------------------------------------------
-
-/// Whether the Grok translator replaces caller search tools with xAI-hosted
-/// search and requires hosted tool use on explicit search turns.
-///
-/// The disabled policy preserves caller tools, instructions, and tool choice.
-/// It adds `x_search` only to X-specific turns because the caller has no
-/// equivalent access to xAI's X index.
-///
-/// The enabled policy favors xAI-hosted search and citations. Hosted tools
-/// replace caller search implementations, matching turns receive search
-/// guidance, and explicit search turns use `tool_choice: required`.
-///
-/// Set `CCP_GROK_HOSTED_SEARCH` to `1`, `on`, or `true` to enable this policy.
-pub fn parse_grok_hosted_search(raw: Option<&str>) -> bool {
-    matches!(raw.map(str::trim), Some("1" | "on" | "true"))
-}
-
-pub fn grok_hosted_search() -> bool {
-    parse_grok_hosted_search(std::env::var("CCP_GROK_HOSTED_SEARCH").ok().as_deref())
-}
-
-// ---------------------------------------------------------------------------
-// Grok hosted-search block shape (CCP_GROK_SEARCH_BLOCKS)
-// ---------------------------------------------------------------------------
-
-/// How a hosted search that xAI ran is reported to the client.
-///
-/// `Text` projects the search query into a standard `text` block.
-///
-/// `Native` preserves the Anthropic server-tool shape: `server_tool_use`
-/// followed by `web_search_tool_result` or `x_search_tool_result`. Select this
-/// shape for clients that consume hosted-tool blocks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GrokSearchBlocks {
-    Text,
-    Native,
-}
-
-pub fn parse_grok_search_blocks(raw: Option<&str>) -> GrokSearchBlocks {
-    match raw.map(str::trim) {
-        Some("native") => GrokSearchBlocks::Native,
-        // Text is the compatibility-safe fallback for empty or unknown values.
-        _ => GrokSearchBlocks::Text,
-    }
-}
-
-pub fn grok_search_blocks() -> GrokSearchBlocks {
-    parse_grok_search_blocks(std::env::var("CCP_GROK_SEARCH_BLOCKS").ok().as_deref())
-}
-
-struct ResolvedOpenCodeConfig {
-    api_key: Option<String>,
-    api_key_source: Option<&'static str>,
-    base_url: String,
-}
-
-fn resolve_opencode_config(
-    env: &HashMap<String, String>,
-    config_dir: &Path,
-) -> ResolvedOpenCodeConfig {
-    let file = read_file_config(config_dir).and_then(|file| file.opencode);
-    let file_key = file
-        .as_ref()
-        .and_then(|config| config.api_key.as_ref())
-        .filter(|value| !value.is_empty());
-    let (api_key, api_key_source) = if let Some(value) = env
-        .get("CCP_OPENCODE_API_KEY")
-        .filter(|value| !value.is_empty())
-    {
-        (Some(value.clone()), Some("CCP_OPENCODE_API_KEY"))
-    } else if let Some(value) = env
-        .get("OPENCODE_API_KEY")
-        .filter(|value| !value.is_empty())
-    {
-        (Some(value.clone()), Some("OPENCODE_API_KEY"))
-    } else if let Some(value) = file_key {
-        (Some(value.clone()), Some("config.json"))
-    } else {
-        (None, None)
-    };
-    let base_url = env
-        .get("CCP_OPENCODE_BASE_URL")
-        .filter(|value| !value.is_empty())
-        .cloned()
-        .or_else(|| {
-            file.as_ref()
-                .and_then(|config| config.base_url.as_ref())
-                .filter(|value| !value.is_empty())
-                .cloned()
-        })
-        .unwrap_or_else(|| "https://opencode.ai/zen/go/v1".to_string());
-
-    ResolvedOpenCodeConfig {
-        api_key,
-        api_key_source,
-        base_url,
-    }
-}
-
-pub fn opencode_api_key() -> Option<String> {
-    let env: HashMap<_, _> = std::env::vars().collect();
-    resolve_opencode_config(&env, &paths::config_dir()).api_key
-}
-
-pub fn opencode_api_key_source() -> Option<&'static str> {
-    let env: HashMap<_, _> = std::env::vars().collect();
-    resolve_opencode_config(&env, &paths::config_dir()).api_key_source
-}
-
-pub fn opencode_base_url() -> String {
-    let env: HashMap<_, _> = std::env::vars().collect();
-    resolve_opencode_config(&env, &paths::config_dir()).base_url
-}
-
-pub fn is_verbose() -> bool {
-    log_verbose()
-}
-
-pub fn kimi_oauth_host() -> String {
-    let env: HashMap<_, _> = std::env::vars().collect();
-    if let Some(raw) = env.get("CCP_KIMI_OAUTH_HOST") {
-        return raw.clone();
-    }
-    let config_dir = paths::config_dir();
-    if let Some(file) = read_file_config(&config_dir)
-        && let Some(kimi) = file.kimi
-        && let Some(host) = kimi.oauth_host
-    {
-        return host;
-    }
-    "https://auth.kimi.com".to_string()
-}
-
-pub fn kimi_base_url() -> String {
-    let env: HashMap<_, _> = std::env::vars().collect();
-    if let Some(raw) = env.get("CCP_KIMI_BASE_URL") {
-        return raw.clone();
-    }
-    let config_dir = paths::config_dir();
-    if let Some(file) = read_file_config(&config_dir)
-        && let Some(kimi) = file.kimi
-        && let Some(url) = kimi.base_url
-    {
-        return url;
-    }
-    "https://api.kimi.com/coding/v1".to_string()
-}
-
-pub fn kimi_user_agent(default: &str) -> String {
-    let env: HashMap<_, _> = std::env::vars().collect();
-    if let Some(raw) = env.get("CCP_KIMI_USER_AGENT") {
-        return raw.clone();
-    }
-    if let Some(raw) = env.get("CCP_USER_AGENT") {
-        return raw.clone();
-    }
-    let config_dir = paths::config_dir();
-    if let Some(file) = read_file_config(&config_dir)
-        && let Some(kimi) = file.kimi
-        && let Some(ua) = kimi.user_agent
-    {
-        return ua;
-    }
-    default.to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -786,8 +465,8 @@ fn resolve_codex_cache_policy(
 
 pub(crate) fn codex_cache_policy() -> CodexCachePolicy {
     static POLICY: once_cell::sync::Lazy<CodexCachePolicy> = once_cell::sync::Lazy::new(|| {
-        let resolver = paths::DirResolverEnv::default();
-        let file = read_file_config(&paths::resolve_config_dir(&resolver));
+        let (resolver, config_dir) = config_profile();
+        let file = read_file_config(&config_dir);
         resolve_codex_cache_policy(
             &resolver.env,
             file.as_ref().and_then(|file| file.codex.as_ref()),
@@ -905,78 +584,7 @@ pub fn codex_header_timeout_ms() -> u64 {
     settings.header_timeout_ms
 }
 
-// ---------------------------------------------------------------------------
-// Cursor config
-// ---------------------------------------------------------------------------
-
-pub fn cursor_base_url() -> String {
-    let env: HashMap<_, _> = std::env::vars().collect();
-    if let Some(raw) = env.get("CCP_CURSOR_BASE_URL") {
-        return raw.clone();
-    }
-    let config_dir = paths::config_dir();
-    if let Some(file) = read_file_config(&config_dir)
-        && let Some(cursor) = file.cursor
-        && let Some(url) = cursor.base_url
-    {
-        return url;
-    }
-    "https://api2.cursor.sh".to_string()
-}
-
-pub fn cursor_client_version() -> String {
-    let env: HashMap<_, _> = std::env::vars().collect();
-    if let Some(raw) = env.get("CCP_CURSOR_CLIENT_VERSION") {
-        return raw.clone();
-    }
-    let config_dir = paths::config_dir();
-    if let Some(file) = read_file_config(&config_dir)
-        && let Some(cursor) = file.cursor
-        && let Some(version) = cursor.client_version
-    {
-        return version;
-    }
-    detect_cursor_agent_version().unwrap_or_else(|| "cli-2026.07.23-e383d2b".to_string())
-}
-
-fn detect_cursor_agent_version() -> Option<String> {
-    let output = std::process::Command::new("cursor-agent")
-        .arg("--version")
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let version = String::from_utf8(output.stdout).ok()?;
-    let version = version.lines().next()?.trim();
-    if version.is_empty() {
-        return None;
-    }
-    Some(if version.starts_with("cli-") {
-        version.to_string()
-    } else {
-        format!("cli-{version}")
-    })
-}
-
-pub fn cursor_agent_bundle() -> Option<String> {
-    let env: HashMap<_, _> = std::env::vars().collect();
-    if let Some(raw) = env.get("CCP_CURSOR_AGENT_BUNDLE") {
-        return Some(raw.clone());
-    }
-    let config_dir = paths::config_dir();
-    if let Some(file) = read_file_config(&config_dir)
-        && let Some(cursor) = file.cursor
-        && let Some(bundle) = cursor.agent_bundle
-    {
-        return Some(bundle);
-    }
-    None
-}
-
-// Contains only request settings: the raw environment and file (including
-// credentials for other providers) are dropped after resolution. Deliberately
-// no Debug implementation.
+// Contains only resolved request settings. Deliberately no Debug implementation.
 pub(crate) struct CodexRequestSettings {
     loaded: LoadedConfig,
     directories: paths::DirResolverEnv,
@@ -1006,21 +614,20 @@ tokio::task_local! { static REQUEST_SETTINGS: Arc<CodexRequestSettings>; }
 
 impl CodexRequestSettings {
     pub(crate) fn capture() -> Arc<Self> {
-        Self::for_env(std::env::vars().collect())
+        let (env, invalid_config_dir) = collect_profile_env();
+        let (resolver, config_dir) =
+            resolve_config_profile(paths::DirResolverEnv::from_env(env), invalid_config_dir);
+        Self::for_profile(resolver, config_dir)
     }
 
+    #[cfg(test)]
     pub(crate) fn for_env(env: HashMap<String, String>) -> Arc<Self> {
-        let home = env
-            .get("HOME")
-            .or_else(|| env.get("USERPROFILE"))
-            .cloned()
-            .unwrap_or_else(|| "/".to_string());
-        let resolver = paths::DirResolverEnv {
-            platform: std::env::consts::OS.into(),
-            env,
-            home,
-        };
+        let resolver = paths::DirResolverEnv::from_env(env);
         let config_dir = paths::resolve_config_dir(&resolver);
+        Self::for_profile(resolver, config_dir)
+    }
+
+    fn for_profile(resolver: paths::DirResolverEnv, config_dir: PathBuf) -> Arc<Self> {
         let file = read_file_config(&config_dir);
         let codex = file.as_ref().and_then(|file| file.codex.as_ref());
         Arc::new(Self {
@@ -1529,7 +1136,7 @@ mod tests {
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn direct_provider_and_server_style_logging_share_one_snapshot() {
-        use crate::provider::{Provider, RequestContext};
+        use crate::provider::{MessagesHandler, RequestContext};
         let _guard = ENV_LOCK.lock().unwrap();
         let dir = tempfile::TempDir::new().unwrap();
         let _env = isolated_env(&dir);
@@ -1601,6 +1208,92 @@ mod tests {
                 assert_eq!(codex_transport(), CodexTransport::WebSocket);
             })
             .await;
+    }
+
+    // Do not run even a failing version of this regression against macOS Keychain.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[tokio::test]
+    async fn non_unicode_explicit_profile_is_rejected_inside_request_scope() {
+        use crate::providers::codex::{auth::token_store::file_store, client::CodexHttpClient};
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt, time::Duration};
+
+        const CHILD: &str = "CCP_TEST_NON_UNICODE_PROFILE_CHILD";
+        const RECORD: &[u8] = br#"{"access":"a","refresh":"r","expires":4102444800000}"#;
+        if let Some(valid_profile) = std::env::var_os(CHILD) {
+            let good = CodexRequestSettings::for_env(HashMap::from([(
+                "CCP_CONFIG_DIR".into(),
+                valid_profile.into_string().unwrap(),
+            )]));
+            let (_, measurements) =
+                crate::providers::codex::performance::observe(request_scope(async {
+                    let error = CodexHttpClient::new()
+                        .auth_manager()
+                        .get_auth()
+                        .await
+                        .unwrap_err();
+                    assert_eq!(error.to_string(), "CCP_CONFIG_DIR is not valid UTF-8");
+                    assert_eq!(load_config().port, 18765);
+                    assert_eq!(
+                        paths::config_dir().as_os_str(),
+                        std::env::var_os("CCP_CONFIG_DIR").unwrap()
+                    );
+                    tokio::spawn(inherit_request_scope(async {
+                        let store = file_store();
+                        assert!(store.auth_path().is_empty());
+                        let record = serde_json::from_slice(RECORD).unwrap();
+                        for error in [
+                            store.load_auth().unwrap_err(),
+                            store.save_auth(record).unwrap_err(),
+                            store.clear_auth().unwrap_err(),
+                        ] {
+                            assert_eq!(error.to_string(), "CCP_CONFIG_DIR is not valid UTF-8");
+                        }
+                    }))
+                    .await
+                    .unwrap();
+                }))
+                .await;
+            assert_eq!(measurements.config_reads, 0);
+            // A valid request snapshot wins even when the process has an invalid override.
+            good.scope(async {
+                assert_eq!(load_config().port, 18888);
+                assert!(paths::config_dir().to_str().is_some());
+            })
+            .await;
+            return;
+        }
+
+        let home = tempfile::TempDir::new().unwrap();
+        let selected = home.path().join(OsStr::from_bytes(b"selected-\xff"));
+        let default = home.path().join(".config/claude-code-proxy");
+        for profile in [&selected, &default] {
+            fs::create_dir_all(profile.join("codex")).unwrap();
+            fs::write(profile.join("codex/auth.json"), RECORD).unwrap();
+            fs::write(profile.join("config.json"), r#"{"port":18888}"#).unwrap();
+        }
+        assert_cmd::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "config::tests::non_unicode_explicit_profile_is_rejected_inside_request_scope",
+            ])
+            .env_clear()
+            .envs([
+                ("HOME", home.path()),
+                ("USERPROFILE", home.path()),
+                ("XDG_CONFIG_HOME", home.path()),
+                ("XDG_STATE_HOME", home.path()),
+                ("CCP_CONFIG_DIR", &selected),
+                (CHILD, &default),
+            ])
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .timeout(Duration::from_secs(5))
+            .assert()
+            .success()
+            .stdout(predicates::str::contains("1 passed"));
+        for profile in [&selected, &default] {
+            assert_eq!(fs::read(profile.join("codex/auth.json")).unwrap(), RECORD);
+            assert!(!profile.join("codex/auth.json.lock").exists());
+        }
     }
 
     #[tokio::test]
@@ -1684,7 +1377,6 @@ mod tests {
             EnvGuard::unset("CCP_CODEX_TRANSCRIPTIONS_API"),
             EnvGuard::unset("CCP_CODEX_HEADER_TIMEOUT_MS"),
             EnvGuard::unset("CCP_AUTO_REVIEW_MODEL"),
-            EnvGuard::unset("CCP_GROK_CLIENT_VERSION"),
         ];
         guards.push(EnvGuard::set("CCP_CONFIG_DIR", config.path()));
         guards
@@ -1695,54 +1387,6 @@ mod tests {
             "CCP_CONFIG_DIR".to_string(),
             config.path().to_string_lossy().into_owned(),
         )])
-    }
-
-    #[test]
-    fn grok_client_version_defaults_and_overrides() {
-        let _lock = ENV_LOCK.lock().unwrap();
-        let config = tempfile::TempDir::new().unwrap();
-        let _guards = isolated_env(&config);
-        assert_eq!(grok_client_version(), "1.0.13");
-
-        std::fs::write(
-            config.path().join("config.json"),
-            r#"{"grok":{"clientVersion":"1.0.14"}}"#,
-        )
-        .unwrap();
-        assert_eq!(grok_client_version(), "1.0.14");
-
-        let _version = EnvGuard::set("CCP_GROK_CLIENT_VERSION", "1.0.15");
-        assert_eq!(grok_client_version(), "1.0.15");
-    }
-
-    #[test]
-    fn opencode_config_reads_file_and_env_precedence() {
-        let config = tempfile::TempDir::new().unwrap();
-        std::fs::write(
-            config.path().join("config.json"),
-            r#"{"opencode":{"apiKey":"file-key","baseUrl":"https://file.example/v1"}}"#,
-        )
-        .unwrap();
-        let mut env = HashMap::new();
-        let resolved = resolve_opencode_config(&env, config.path());
-        assert_eq!(resolved.api_key.as_deref(), Some("file-key"));
-        assert_eq!(resolved.api_key_source, Some("config.json"));
-        assert_eq!(resolved.base_url, "https://file.example/v1");
-
-        env.insert("OPENCODE_API_KEY".into(), "standard-key".into());
-        let resolved = resolve_opencode_config(&env, config.path());
-        assert_eq!(resolved.api_key.as_deref(), Some("standard-key"));
-        assert_eq!(resolved.api_key_source, Some("OPENCODE_API_KEY"));
-
-        env.insert("CCP_OPENCODE_API_KEY".into(), "ccp-key".into());
-        env.insert(
-            "CCP_OPENCODE_BASE_URL".into(),
-            "https://env.example/v1".into(),
-        );
-        let resolved = resolve_opencode_config(&env, config.path());
-        assert_eq!(resolved.api_key.as_deref(), Some("ccp-key"));
-        assert_eq!(resolved.api_key_source, Some("CCP_OPENCODE_API_KEY"));
-        assert_eq!(resolved.base_url, "https://env.example/v1");
     }
 
     #[test]
@@ -2134,19 +1778,19 @@ mod tests {
         let config = tempfile::TempDir::new().unwrap();
         std::fs::write(
             config.path().join("config.json"),
-            r#"{"autoReviewModel":"grok-4.5"}"#,
+            r#"{"autoReviewModel":"gpt-5.5"}"#,
         )
         .unwrap();
         let _env = isolated_env(&config);
 
-        assert_eq!(auto_review_model().as_deref(), Some("grok-4.5"));
+        assert_eq!(auto_review_model().as_deref(), Some("gpt-5.5"));
         {
             let _model_env = EnvGuard::set("CCP_AUTO_REVIEW_MODEL", "gpt-5.6-terra");
             assert_eq!(auto_review_model().as_deref(), Some("gpt-5.6-terra"));
         }
         {
             let _model_env = EnvGuard::set("CCP_AUTO_REVIEW_MODEL", "");
-            assert_eq!(auto_review_model().as_deref(), Some("grok-4.5"));
+            assert_eq!(auto_review_model().as_deref(), Some("gpt-5.5"));
         }
     }
 

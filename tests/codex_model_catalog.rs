@@ -250,7 +250,32 @@ async fn catalog_drives_discovery_routing_tiers_and_lanes_in_actual_process() {
             json!({"codex":{"fullLane":full_lane}}).to_string(),
         )
         .unwrap();
-        for (model, lite) in [("gpt-test-future", true), ("gpt-test-hidden", false)] {
+        for (model, base, lite, tier) in [
+            ("gpt-test-future", "gpt-test-future", true, None),
+            ("gpt-test-hidden", "gpt-test-hidden", false, None),
+            ("gpt-6-luna", "gpt-6-luna", true, None),
+            ("gpt-6.2-sol", "gpt-6.2-sol", !full_lane, None),
+            (
+                "gpt-6.2-sol-fast",
+                "gpt-6.2-sol",
+                !full_lane,
+                Some("priority"),
+            ),
+            ("gpt-6.2-astra", "gpt-6.2-astra", !full_lane, None),
+            (
+                "gpt-6.2-astra-fast",
+                "gpt-6.2-astra",
+                !full_lane,
+                Some("priority"),
+            ),
+            ("gpt-6.3-astra", "gpt-6.3-astra", !full_lane, None),
+            (
+                "gpt-6.3-astra-fast",
+                "gpt-6.3-astra",
+                !full_lane,
+                Some("priority"),
+            ),
+        ] {
             for route in ["/v1/responses", "/v1/messages"] {
                 let body = if route == "/v1/responses" {
                     json!({"model":model,"input":"synthetic"})
@@ -267,15 +292,17 @@ async fn catalog_drives_discovery_routing_tiers_and_lanes_in_actual_process() {
                     response.status().is_success(),
                     "{model} {route} fullLane={full_lane}"
                 );
-                let (headers, _) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                let (headers, wire) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
                     .await
                     .unwrap()
                     .unwrap();
                 assert_eq!(
                     headers.contains_key("x-openai-internal-codex-responses-lite"),
                     lite,
-                    "catalog lane must remain authoritative for {model} fullLane={full_lane}"
+                    "{model} {route} fullLane={full_lane}"
                 );
+                assert_eq!(wire["model"], base);
+                assert_eq!(wire.get("service_tier").and_then(Value::as_str), tier);
             }
         }
     }

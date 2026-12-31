@@ -6,7 +6,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex, OnceLock,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -207,9 +207,22 @@ impl Writer {
     }
 
     pub(crate) fn enqueue(&self, record: Record) -> bool {
+        self.enqueue_with(record, || self.shared.queue.try_lock().ok())
+    }
+
+    #[cfg(test)]
+    fn enqueue_fixture(&self, record: Record) -> bool {
+        self.enqueue_with(record, || Some(self.shared.queue.lock().unwrap()))
+    }
+
+    fn enqueue_with<'a>(
+        &'a self,
+        record: Record,
+        lock: impl FnOnce() -> Option<MutexGuard<'a, Queue>>,
+    ) -> bool {
         let bytes = record.bytes();
         if bytes <= MAX_RECORD_BYTES
-            && let Ok(mut queue) = self.shared.queue.try_lock()
+            && let Some(mut queue) = lock()
             && !queue.closed
             && queue.records.len() < MAX_QUEUE_RECORDS
             && queue.bytes.saturating_add(bytes) <= MAX_QUEUE_BYTES
@@ -287,6 +300,22 @@ static WRITER: OnceLock<Writer> = OnceLock::new();
 pub(crate) fn global() -> &'static Writer {
     WRITER.get_or_init(Writer::start)
 }
+pub(crate) fn enqueue(record: Record) -> bool {
+    #[cfg(test)]
+    if let Some(writer) = FIXTURE_WRITER.with(|writer| writer.borrow().clone()) {
+        return writer.enqueue_fixture(record);
+    }
+    global().enqueue(record)
+}
+
+pub(crate) fn omit(capture: Option<&CaptureProgress>) {
+    #[cfg(test)]
+    if let Some(writer) = FIXTURE_WRITER.with(|writer| writer.borrow().clone()) {
+        return writer.omit(capture);
+    }
+    global().omit(capture);
+}
+
 pub fn diagnostics_snapshot() -> DiagnosticsSnapshot {
     WRITER
         .get()
@@ -747,6 +776,80 @@ fn write_record_with_retention(
     }
 }
 
+// Only content fixtures opt into an isolated writer with reliable admission
+// under mutex contention. Size, capacity and disk handling are unchanged.
+#[cfg(test)]
+thread_local! {
+    static FIXTURE_WRITER: std::cell::RefCell<Option<Arc<Writer>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct FixtureWriter(Arc<Writer>);
+
+#[cfg(test)]
+impl FixtureWriter {
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(Writer::start()))
+    }
+
+    // Async users must use a current-thread runtime and emit on that thread.
+    pub(crate) fn enter(&self) -> FixtureWriterScope<'_> {
+        FIXTURE_WRITER.with(|writer| {
+            let mut writer = writer.borrow_mut();
+            assert!(writer.is_none(), "nested fixture writer scope");
+            *writer = Some(self.0.clone());
+        });
+        FixtureWriterScope(std::marker::PhantomData)
+    }
+
+    pub(crate) fn flush(&self) {
+        assert!(self.0.flush(Duration::from_secs(2)));
+    }
+
+    pub(crate) fn pause(&self) -> FixtureWriterPause {
+        self.flush();
+        let pause = Arc::new(FixturePause {
+            state: Mutex::new((false, false)),
+            changed: Condvar::new(),
+        });
+        let guard = FixtureWriterPause(pause.clone());
+        let mut record = Record::log(PathBuf::new(), Vec::new(), false);
+        record.pause = Some(pause.clone());
+        assert!(self.0.enqueue_fixture(record));
+        let (state, _) = pause
+            .changed
+            .wait_timeout_while(
+                pause.state.lock().unwrap(),
+                Duration::from_secs(2),
+                |state| !state.0,
+            )
+            .unwrap();
+        let is_ready = state.0;
+        drop(state);
+        assert!(is_ready, "fixture writer did not reach its barrier");
+        guard
+    }
+}
+
+#[cfg(test)]
+impl Drop for FixtureWriter {
+    fn drop(&mut self) {
+        self.0.shutdown(Duration::from_secs(2));
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct FixtureWriterScope<'a>(
+    std::marker::PhantomData<(&'a FixtureWriter, std::rc::Rc<()>)>,
+);
+
+#[cfg(test)]
+impl Drop for FixtureWriterScope<'_> {
+    fn drop(&mut self) {
+        FIXTURE_WRITER.with(|writer| *writer.borrow_mut() = None);
+    }
+}
+
 // Fixture-only admission barrier: holds the native writer OUTSIDE its queue
 // while a small multi-artifact fixture emits. Production admission stays lossy.
 #[cfg(test)]
@@ -763,30 +866,6 @@ impl Drop for FixtureWriterPause {
         self.0.changed.notify_all();
     }
 }
-#[cfg(test)]
-pub(crate) fn pause_for_fixture() -> FixtureWriterPause {
-    assert!(flush_diagnostics(Duration::from_secs(2)));
-    let pause = Arc::new(FixturePause {
-        state: Mutex::new((false, false)),
-        changed: Condvar::new(),
-    });
-    let guard = FixtureWriterPause(pause.clone());
-    let mut record = Record::log(PathBuf::new(), Vec::new(), false);
-    record.pause = Some(pause.clone());
-    assert!(global().enqueue(record));
-    let (state, _) = pause
-        .changed
-        .wait_timeout_while(
-            pause.state.lock().unwrap(),
-            Duration::from_secs(2),
-            |state| !state.0,
-        )
-        .unwrap();
-    assert!(state.0, "fixture writer did not reach its barrier");
-    drop(state);
-    guard
-}
-
 /// Serialize without ever allocating a full oversized diagnostic copy.
 pub(crate) fn bounded_json(value: &impl serde::Serialize, pretty: bool) -> Option<Vec<u8>> {
     struct Limited(Vec<u8>);
@@ -842,7 +921,7 @@ mod tests {
         let foreign = root.join("proxy.notes");
         std::fs::write(&foreign, [b'f'; 100]).unwrap();
         let writer = retained_writer(100);
-        assert!(writer.enqueue(Record::log(root.join("proxy.log"), vec![b'l'; 20], false)));
+        assert!(writer.enqueue_fixture(Record::log(root.join("proxy.log"), vec![b'l'; 20], false)));
         assert!(writer.shutdown(Duration::from_secs(1)));
         assert!(
             !oldest.exists(),
@@ -861,7 +940,7 @@ mod tests {
         let path = temp.path().join("proxy.log");
         std::fs::write(&path, b"existing").unwrap();
         let writer = retained_writer(16);
-        assert!(writer.enqueue(Record::log(path.clone(), vec![b'x'; 17], false)));
+        assert!(writer.enqueue_fixture(Record::log(path.clone(), vec![b'x'; 17], false)));
         assert!(writer.shutdown(Duration::from_secs(1)));
         assert_eq!(std::fs::read(path).unwrap(), b"existing");
         assert_eq!(writer.snapshot().dropped, 1);
@@ -879,13 +958,13 @@ mod tests {
         symlink(&secret, temp.path().join("proxy.1")).unwrap();
         symlink(outside.path(), temp.path().join("errors")).unwrap();
         let writer = retained_writer(8);
-        assert!(writer.enqueue(Record::log(
+        assert!(writer.enqueue_fixture(Record::log(
             temp.path().join("proxy.log"),
             b"ok".to_vec(),
             false
         )));
         assert!(writer.flush(Duration::from_secs(1)));
-        assert!(writer.enqueue(Record::file(
+        assert!(writer.enqueue_fixture(Record::file(
             temp.path().join("errors/1-r.json"),
             b"overwrite".to_vec()
         )));
@@ -908,13 +987,13 @@ mod tests {
         let first_path = first.path().join("proxy.log");
         let second_path = second.path().join("proxy.log");
         let writer = retained_writer(40);
-        assert!(writer.enqueue(Record::log(first_path.clone(), vec![b'a'; 30], false)));
+        assert!(writer.enqueue_fixture(Record::log(first_path.clone(), vec![b'a'; 30], false)));
         assert!(writer.flush(Duration::from_secs(1)));
         std::fs::File::open(&first_path)
             .unwrap()
             .set_modified(std::time::UNIX_EPOCH)
             .unwrap();
-        assert!(writer.enqueue(Record::log(second_path.clone(), vec![b'b'; 30], false)));
+        assert!(writer.enqueue_fixture(Record::log(second_path.clone(), vec![b'b'; 30], false)));
         assert!(writer.shutdown(Duration::from_secs(1)));
         assert!(
             !first_path.exists(),
@@ -939,7 +1018,7 @@ mod tests {
             .unwrap();
         std::fs::write(&managed, [b't'; 30]).unwrap();
         let writer = retained_writer(20);
-        assert!(writer.enqueue(Record::log(
+        assert!(writer.enqueue_fixture(Record::log(
             temp.path().join("proxy.log"),
             vec![b'l'; 10],
             false
@@ -960,7 +1039,7 @@ mod tests {
         let old = request.join("000001-request.json");
         std::fs::write(&old, [b'o'; 20]).unwrap();
         let writer = retained_writer(30);
-        assert!(writer.enqueue(Record::capture(
+        assert!(writer.enqueue_fixture(Record::capture(
             request.join("000002-response.json"),
             vec![b'n'; 20],
             Arc::new(CaptureProgress::default()),
@@ -988,7 +1067,7 @@ mod tests {
                 (&first, if prune_at_completion { 150 } else { 20 }),
                 (&second, if prune_at_completion { 50 } else { 20 }),
             ] {
-                assert!(writer.enqueue(Record::capture(
+                assert!(writer.enqueue_fixture(Record::capture(
                     path.clone(),
                     vec![b'x'; bytes],
                     progress.clone(),
@@ -1004,7 +1083,7 @@ mod tests {
                 "kind":"diagnostic_capture_completion", "complete":false,
                 "accepted_records":progress.accepted.load(Ordering::Relaxed), "dropped":0, "failed":0,
             });
-            assert!(writer.enqueue(Record::capture(
+            assert!(writer.enqueue_fixture(Record::capture(
                 marker.clone(),
                 serde_json::to_vec(&completion).unwrap(),
                 progress,
@@ -1032,7 +1111,7 @@ mod tests {
                 );
             } else {
                 assert_eq!(completion["complete"], true);
-                assert!(writer.enqueue(Record::log(
+                assert!(writer.enqueue_fixture(Record::log(
                     temp.path().join("proxy.log"),
                     vec![b'l'; 200],
                     false
@@ -1058,7 +1137,9 @@ mod tests {
 
     #[test]
     fn queued_logs_bind_destination_redaction_and_stderr_policy_at_emit() {
-        let pause = pause_for_fixture();
+        let fixture = FixtureWriter::new();
+        let _scope = fixture.enter();
+        let pause = fixture.pause();
         let first = tempfile::tempdir().unwrap();
         let second = tempfile::tempdir().unwrap();
         let settings = |path: &Path, verbose: bool| {
@@ -1083,12 +1164,13 @@ mod tests {
         };
         let logger = super::super::create_logger("emission-policy");
         {
+            let _lock = super::super::STDERR_TEST_LOCK.lock().unwrap();
             let _suppression = super::super::suppress_stderr();
             a.sync_scope(|| logger.warn("first", Some(fields())));
         }
         b.sync_scope(|| logger.info("second", Some(fields())));
         {
-            let queue = global().shared.queue.lock().unwrap();
+            let queue = fixture.0.shared.queue.lock().unwrap();
             let first = queue
                 .records
                 .iter()
@@ -1100,7 +1182,7 @@ mod tests {
             );
         }
         drop(pause);
-        assert!(flush_diagnostics(Duration::from_secs(2)));
+        fixture.flush();
         let first: serde_json::Value =
             serde_json::from_slice(&std::fs::read(first_path).unwrap()).unwrap();
         let second: serde_json::Value =
@@ -1129,7 +1211,7 @@ mod tests {
                 }
                 Ok(())
             });
-            assert!(writer.enqueue(record(payload)));
+            assert!(writer.enqueue_fixture(record(payload)));
             entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
             for _ in 0..if payload == 1 {
                 MAX_QUEUE_RECORDS + 1
@@ -1172,12 +1254,11 @@ mod tests {
     #[test]
     fn failed_sink_does_not_hide_loss_or_stop_following_records() {
         let writer = Writer::with_sink(|_| Err(io::Error::other("scripted disk failure")));
-        // A transient try-lock loss is legal; use one record to test the sink.
-        assert!(writer.enqueue(record(1)));
+        assert!(writer.enqueue_fixture(record(1)));
         assert!(writer.flush(Duration::from_secs(1)));
         assert_eq!(writer.snapshot().failed, 1);
         assert_eq!(writer.snapshot().written, 0);
-        assert!(writer.enqueue(record(1)));
+        assert!(writer.enqueue_fixture(record(1)));
         assert!(writer.shutdown(Duration::from_secs(1)));
         assert_eq!(writer.snapshot().failed, 2);
     }
@@ -1189,7 +1270,7 @@ mod tests {
         let writer = Writer::with_sink(write_record);
         let bad = temp.path().join("bad");
         std::fs::create_dir(&bad).unwrap();
-        assert!(writer.enqueue(Record::capture(
+        assert!(writer.enqueue_fixture(Record::capture(
             bad,
             b"{}".to_vec(),
             progress.clone(),
@@ -1197,7 +1278,7 @@ mod tests {
         )));
         assert!(writer.flush(Duration::from_secs(1)));
         let marker = temp.path().join("marker.json");
-        assert!(writer.enqueue(Record::capture(
+        assert!(writer.enqueue_fixture(Record::capture(
             marker.clone(),
             b"{}".to_vec(),
             progress,
@@ -1219,7 +1300,7 @@ mod tests {
             .set_len(super::super::MAX_LOG_BYTES + 1)
             .unwrap();
         let writer = Writer::with_sink(write_record);
-        assert!(writer.enqueue(Record::log(
+        assert!(writer.enqueue_fixture(Record::log(
             path.clone(),
             b"{\"msg\":\"hello\"}\n".to_vec(),
             false

@@ -1,30 +1,36 @@
 ---
-title: Choosing a provider
-description: Compare claude-code-proxy providers by account, protocol, models, reasoning, multimodal input, tools, and operational tradeoffs.
+title: Migrate to Codex-only
+description: Update settings and model names from a multi-provider build without removing local data.
 ---
 
-This fork supports compatibility only with Codex. Other provider implementations remain available without guarantees; use them at your own risk. One `serve` process routes requests by model ID.
+Codex is now the only upstream. The Kimi, Grok, OpenCode Go, and Cursor Agent
+integrations and their CLI subcommands are gone. Your existing proxy-owned
+Codex sign-in still works; use `claude-code-proxy codex auth status` to check it
+or `claude-code-proxy codex auth login` to sign in for the first time.
 
-| Provider | Account | Upstream protocol | Model selection | Notable capabilities |
-| --- | --- | --- | --- | --- |
-| [Codex](codex.md) | ChatGPT Plus or Pro | OpenAI Responses over WebSocket or HTTP SSE | Named Codex catalog, `-fast` and `-ultrafast` variants | Function tools, image input, hosted web search, reasoning summaries, optional native Responses route |
-| [Kimi](kimi.md) | kimi.com with Kimi Code access | OpenAI-style chat completions | `kimi-for-coding` and aliases | Function tools, reasoning, image and video input |
-| [Grok](grok.md) | grok.com | Responses API | `grok-composer-2.5-fast`, `grok-4.5`, `grok-4.6` | Function tools, reasoning, web search, X search, citations |
-| [OpenCode Go](opencode-go.md) | OpenCode Go subscription | OpenAI-compatible Chat Completions, OpenAI Responses, or Anthropic-compatible Messages | Non-conflicting bare IDs and `opencode-go/<model-id>` forms | Coding model catalog |
-| [Cursor Agent](cursor-agent.md) | Cursor account | HTTP/2 Connect stream | Cursor modes and `cursor:<model-id>` prefixes | Dynamic model catalog, effort variants, images, plan and ask modes, session continuation |
+1. Run `claude-code-proxy models` and choose registered Codex IDs, for example
+   `gpt-6-sol` for the main model and `gpt-6-luna` for small/fast requests.
+   Replace old model IDs in `ANTHROPIC_MODEL`, `ANTHROPIC_SMALL_FAST_MODEL`,
+   model aliases in your launch scripts or profiles, and API clients' `model`
+   fields. Review any forced model in `CCP_CODEX_MODEL` or `codex.model` as well.
+   The proxy returns HTTP 400 for unrecognized IDs rather than falling back.
+2. In your settings for the new build, omit `aliasProvider` and unset
+   `CCP_ALIAS_PROVIDER`. Recognized Claude aliases resolve to Codex. The old
+   value `kimi` is ignored with a startup diagnostic if it is still effective.
+   Omit the old `kimi`, `grok`, `opencode`, and `cursor` config sections and stop
+   passing their environment overrides (`CCP_KIMI_*`, `CCP_GROK_*`,
+   `CCP_OPENCODE_*`, `OPENCODE_API_KEY`, and `CCP_CURSOR_*`) to the new proxy.
+3. If you set `CCP_AUTO_REVIEW_MODEL` or `autoReviewModel` to a removed model,
+   replace it with a supported Codex model or unset the override to use
+   `gpt-6-luna`. This applies only to Claude Code's separate classifier requests.
+4. OpenAI-compatible Responses and Chat Completions still require the existing
+   `CCP_CODEX_RESPONSES_API` opt-in and now accept only Codex-routable models.
+   Check the [HTTP API](../reference/http-api.md) for their different field
+   support; in particular, use Responses rather than Chat Completions for
+   function tools.
 
-## Practical guidance
-
-- Start with **Codex** when you have a ChatGPT subscription and want the most developed Claude Code translation path.
-- Choose **Kimi** for the Kimi Code model and multimodal coding input.
-- Choose **Grok** for Grok models and hosted web or X search.
-- Choose **OpenCode Go** when you have a Go subscription and want its documented model catalog in Claude Code.
-- Choose **Cursor Agent** when you want Cursor's model catalog and agent modes. It depends on an installed Cursor Agent bundle for protobuf schemas.
-
-## Shared behavior
-
-All providers route by model ID, use proxy-owned credentials, refresh tokens when supported, stream responses, translate Claude Code tool definitions, and report failures through the same Anthropic-shaped API.
-
-**Account policy matters.** Provider subscriptions, model access, regional availability, rate limits, and rules for unofficial clients can change. Review the terms for your account before using a provider through the proxy.
-
-Use `claude-code-proxy models` for the current compact catalog and `claude-code-proxy models --full` for all advertised aliases. The [Models and routing](../using/models-and-routing.md) page explains aliases and discovery.
+**Do not clean up user data as part of the upgrade.** The new binary neither
+migrates nor deletes old credential files, Keychain entries, client settings,
+or session data. Keep your previous binary and original settings if you need
+rollback; there is no data conversion to reverse. Update only the launch and
+configuration settings you intend to use with the new binary.

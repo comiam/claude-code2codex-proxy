@@ -1,7 +1,5 @@
 use crate::brave::BraveCommand;
-use crate::config::AliasProvider;
 use crate::proxy_speed::ProxySpeedMode;
-use crate::registry::normalize_incoming_model;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -11,7 +9,7 @@ pub const MAX_SESSIONS: usize = 10_000;
 #[derive(Debug, Clone)]
 pub struct SessionState {
     pub seq: u64,
-    pub affinity_provider: Option<AliasProvider>,
+
     pub proxy_speed: Option<ProxySpeedMode>,
     pub(crate) brave_enabled: bool,
     brave_notice: Option<Arc<str>>,
@@ -50,19 +48,15 @@ pub fn existing_session_now(session_id: Option<&str>) -> Option<SessionState> {
 pub fn record_session_request(
     session_id: Option<&str>,
     prior: Option<&SessionState>,
-    provider_name: &str,
-    model: &str,
     now: u64,
 ) -> Option<SessionState> {
-    record_message_request(session_id, prior, provider_name, model, true, false, now).0
+    record_message_request(session_id, prior, false, now).0
 }
 
 pub(crate) fn record_message_request(
     session_id: Option<&str>,
     prior: Option<&SessionState>,
-    provider_name: &str,
-    model: &str,
-    update_affinity: bool,
+
     claim_brave_notice: bool,
     now: u64,
 ) -> (Option<SessionState>, Option<Arc<str>>) {
@@ -70,17 +64,7 @@ pub(crate) fn record_message_request(
         return (None, None);
     };
     let mut store = SESSIONS.lock().expect("session lock");
-    let current = store.record_request(
-        id,
-        prior,
-        provider_name,
-        model,
-        SessionUpdate {
-            update_affinity,
-            ..SessionUpdate::default()
-        },
-        now,
-    );
+    let current = store.record_request(id, prior, SessionUpdate::default(), now);
     let notice = if claim_brave_notice {
         store
             .map
@@ -94,7 +78,6 @@ pub(crate) fn record_message_request(
 
 #[derive(Default)]
 struct SessionUpdate {
-    update_affinity: bool,
     proxy_speed: Option<ProxySpeedMode>,
     brave: Option<BraveCommand>,
 }
@@ -104,8 +87,6 @@ impl SessionStore {
         &mut self,
         id: &str,
         prior: Option<&SessionState>,
-        provider_name: &str,
-        model: &str,
         update: SessionUpdate,
         now: u64,
     ) -> SessionState {
@@ -125,14 +106,14 @@ impl SessionStore {
             })
             .unwrap_or(SessionState {
                 seq: 0,
-                affinity_provider: None,
+
                 proxy_speed: None,
                 brave_enabled: false,
                 brave_notice: None,
                 last_seen: now,
             });
         next.seq += 1;
-        next.last_seen = now;
+        next.last_seen = next.last_seen.max(now);
         if let Some(mode) = update.proxy_speed {
             next.proxy_speed = Some(mode);
         }
@@ -142,16 +123,6 @@ impl SessionStore {
                 BraveCommand::Enable(reason) => Some(reason),
                 BraveCommand::Disable => None,
             };
-        }
-        if update.update_affinity
-            && is_alias_routable_provider(provider_name)
-            && !crate::registry::is_anthropic_alias(normalize_incoming_model(model).as_str())
-        {
-            next.affinity_provider = Some(match provider_name {
-                "codex" => AliasProvider::Codex,
-                "kimi" => AliasProvider::Kimi,
-                _ => next.affinity_provider.unwrap_or(AliasProvider::Codex),
-            });
         }
         if !self.map.contains_key(id) {
             self.order.push_back(id.to_string());
@@ -177,7 +148,7 @@ impl SessionStore {
             }
             // Only /brave (including any undelivered notice) survives inactivity.
             state.seq = 0;
-            state.affinity_provider = None;
+
             state.proxy_speed = None;
         }
         Some(state.clone())
@@ -189,8 +160,6 @@ impl SessionStore {
 pub fn record_session_request_with_speed(
     session_id: Option<&str>,
     prior: Option<&SessionState>,
-    provider_name: &str,
-    model: &str,
     mode: ProxySpeedMode,
     now: u64,
 ) -> Option<SessionState> {
@@ -199,10 +168,7 @@ pub fn record_session_request_with_speed(
     Some(store.record_request(
         id,
         prior,
-        provider_name,
-        model,
         SessionUpdate {
-            update_affinity: true,
             proxy_speed: Some(mode),
             ..SessionUpdate::default()
         },
@@ -219,8 +185,6 @@ pub(crate) fn record_local_brave_request(
     SESSIONS.lock().expect("session lock").record_request(
         session_id,
         prior,
-        "",
-        "",
         SessionUpdate {
             brave: command,
             ..SessionUpdate::default()
@@ -229,19 +193,11 @@ pub(crate) fn record_local_brave_request(
     )
 }
 
-fn is_alias_routable_provider(name: &str) -> bool {
-    matches!(name, "codex" | "kimi")
-}
-
 #[cfg(test)]
 pub fn reset_sessions_for_test() {
     let mut store = SESSIONS.lock().expect("session lock");
     store.map.clear();
     store.order.clear();
-}
-
-pub fn affinity_provider_from_session(session: &SessionState) -> Option<AliasProvider> {
-    session.affinity_provider
 }
 
 #[cfg(test)]
@@ -259,10 +215,7 @@ mod tests {
         store.record_request(
             id,
             prior,
-            "codex",
-            "gpt-5.6-sol",
             SessionUpdate {
-                update_affinity: true,
                 proxy_speed: mode,
                 ..SessionUpdate::default()
             },
@@ -295,19 +248,9 @@ mod tests {
         assert_eq!(b.proxy_speed, None);
         let ordinary = record(&mut store, "a", Some(&a), None, 3);
         assert_eq!(ordinary.proxy_speed, Some(ProxySpeedMode::Fast));
-        let auxiliary = store.record_request(
-            "a",
-            Some(&a),
-            "kimi",
-            "kimi-for-coding",
-            SessionUpdate {
-                update_affinity: false,
-                ..SessionUpdate::default()
-            },
-            4,
-        );
+        let auxiliary = store.record_request("a", Some(&a), SessionUpdate::default(), 4);
         assert_eq!(auxiliary.proxy_speed, Some(ProxySpeedMode::Fast));
-        assert_eq!(auxiliary.affinity_provider, Some(AliasProvider::Codex));
+
         assert_eq!(store.existing_session("b", 4).unwrap().proxy_speed, None);
     }
 
@@ -326,6 +269,33 @@ mod tests {
         assert_eq!(completed_late.proxy_speed, Some(ProxySpeedMode::Off));
         assert_eq!(completed_late.seq, command.seq + 1);
         assert_eq!(initial.proxy_speed, Some(ProxySpeedMode::Fast));
+    }
+
+    #[test]
+    fn wave4c_delayed_request_keeps_newer_idle_deadline() {
+        let mut store = SessionStore::default();
+        let early = 10;
+        let late = 20;
+        let prior = record(&mut store, "a", None, Some(ProxySpeedMode::Fast), early);
+        let latest = record(
+            &mut store,
+            "a",
+            Some(&prior),
+            Some(ProxySpeedMode::Off),
+            late,
+        );
+        let delayed = record(&mut store, "a", Some(&prior), None, early);
+        assert_eq!(delayed.seq, latest.seq + 1);
+        assert_eq!(delayed.proxy_speed, Some(ProxySpeedMode::Off));
+        assert_eq!(prior.proxy_speed, Some(ProxySpeedMode::Fast));
+        assert_eq!(delayed.last_seen, late);
+        let boundary = late + SESSION_IDLE_TTL_MS;
+        let active = store
+            .existing_session("a", boundary)
+            .expect("newer idle deadline");
+        assert_eq!(active.seq, delayed.seq);
+        assert_eq!(active.proxy_speed, delayed.proxy_speed);
+        assert!(store.existing_session("a", boundary + 1).is_none());
     }
 
     #[test]
@@ -361,10 +331,7 @@ mod tests {
         let enabled = store.record_request(
             "a",
             None,
-            "codex",
-            "gpt-5.6-sol",
             SessionUpdate {
-                update_affinity: true,
                 proxy_speed: Some(ProxySpeedMode::Ultrafast),
                 brave: Some(BraveCommand::Enable("reason".into())),
             },
@@ -375,14 +342,12 @@ mod tests {
         assert!(idle.brave_enabled);
         assert_eq!(idle.brave_notice.as_deref(), Some("reason"));
         assert_eq!(idle.proxy_speed, None);
-        assert_eq!(idle.affinity_provider, None);
+
         assert_eq!(idle.seq, 0);
 
         let disabled = store.record_request(
             "a",
             Some(&enabled),
-            "",
-            "",
             SessionUpdate {
                 brave: Some(BraveCommand::Disable),
                 ..SessionUpdate::default()
@@ -508,58 +473,34 @@ mod tests {
     }
 
     #[test]
-    fn public_speed_entry_point_records_request_and_preserves_legacy_callers() {
+    fn speed_entry_point_records_request_and_preserves_speed() {
         let id = "session-speed-public-entry-test";
-        let accepted = record_session_request_with_speed(
-            Some(id),
-            None,
-            "codex",
-            "gpt-5.6-sol",
-            ProxySpeedMode::Ultrafast,
-            1,
-        )
-        .unwrap();
+        let accepted =
+            record_session_request_with_speed(Some(id), None, ProxySpeedMode::Ultrafast, 1)
+                .unwrap();
         assert_eq!(accepted.seq, 1);
         assert_eq!(accepted.proxy_speed, Some(ProxySpeedMode::Ultrafast));
         assert_eq!(
             existing_session(Some(id), 1).unwrap().proxy_speed,
             Some(ProxySpeedMode::Ultrafast)
         );
-        let ordinary =
-            record_session_request(Some(id), Some(&accepted), "codex", "gpt-5.6-sol", 2).unwrap();
+        let ordinary = record_session_request(Some(id), Some(&accepted), 2).unwrap();
         assert_eq!(ordinary.seq, 2);
         assert_eq!(ordinary.proxy_speed, Some(ProxySpeedMode::Ultrafast));
-        assert!(
-            record_session_request_with_speed(
-                None,
-                None,
-                "codex",
-                "gpt-5.6-sol",
-                ProxySpeedMode::Off,
-                3
-            )
-            .is_none()
-        );
+        assert!(record_session_request_with_speed(None, None, ProxySpeedMode::Off, 3).is_none());
     }
 
     #[test]
     fn concurrent_requests_increment_latest_sequence() {
         let session_id = "session-concurrent-sequence-test";
-        let initial = record_session_request(Some(session_id), None, "codex", "gpt-5.6-sol", 1)
-            .expect("initial session");
+        let initial = record_session_request(Some(session_id), None, 1).expect("initial session");
         let handles: Vec<_> = (0..16)
             .map(|offset| {
                 let stale = initial.clone();
                 std::thread::spawn(move || {
-                    record_session_request(
-                        Some(session_id),
-                        Some(&stale),
-                        "codex",
-                        "gpt-5.6-sol",
-                        2 + offset,
-                    )
-                    .expect("recorded session")
-                    .seq
+                    record_session_request(Some(session_id), Some(&stale), 2 + offset)
+                        .expect("recorded session")
+                        .seq
                 })
             })
             .collect();
@@ -569,27 +510,5 @@ mod tests {
             .collect();
         sequences.sort_unstable();
         assert_eq!(sequences, (2..=17).collect::<Vec<_>>());
-    }
-
-    #[test]
-    fn auxiliary_request_does_not_change_session_affinity() {
-        let session_id = "session-affinity-auxiliary-request-test";
-        let initial = record_session_request(Some(session_id), None, "codex", "gpt-5.6-sol", 1)
-            .expect("initial session");
-        assert_eq!(initial.affinity_provider, Some(AliasProvider::Codex));
-
-        let after_review = record_message_request(
-            Some(session_id),
-            Some(&initial),
-            "kimi",
-            "kimi-for-coding",
-            false,
-            false,
-            2,
-        )
-        .0
-        .expect("updated session");
-        assert_eq!(after_review.seq, 2);
-        assert_eq!(after_review.affinity_provider, Some(AliasProvider::Codex));
     }
 }

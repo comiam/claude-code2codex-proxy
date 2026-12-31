@@ -2,7 +2,6 @@ use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, atomic::Ordering};
 
-use crate::config::AliasProvider;
 use crate::logging::REDACT_KEYS;
 use crate::logging::writer::{self, CaptureProgress, Record};
 use crate::paths;
@@ -33,7 +32,7 @@ pub fn traffic_capture_enabled() -> bool {
     if let Some(enabled) = crate::config::captured_traffic_log() {
         return enabled;
     }
-    traffic_capture_enabled_for_env(&std::env::vars().collect())
+    traffic_capture_enabled_for_env(&crate::config::collect_unicode_env())
 }
 
 pub fn traffic_capture_enabled_for_env(env: &std::collections::HashMap<String, String>) -> bool {
@@ -108,12 +107,8 @@ impl TrafficCapture {
         self.json_record(name, value, true);
     }
 
-    pub fn stream_capture(&self) -> StreamTrafficCapture {
-        StreamTrafficCapture::default()
-    }
-
     pub(crate) fn omit(&self) {
-        writer::global().omit(Some(&self.progress));
+        writer::omit(Some(&self.progress));
     }
 
     fn json_record(&self, name: &str, value: &Value, event: bool) {
@@ -151,7 +146,7 @@ impl TrafficCapture {
             self.root.clone()
         };
         let path = dir.join(format!("{:06}-{}", *ordinal, sanitize_path_part(name)));
-        writer::global().enqueue(Record::capture(
+        writer::enqueue(Record::capture(
             path,
             payload,
             self.progress.clone(),
@@ -209,187 +204,6 @@ fn redacted_sse(raw: &[u8]) -> Option<Vec<u8>> {
         }
     }
     Some(output)
-}
-
-pub struct StreamTrafficCapture {
-    upstream_sse: Vec<u8>,
-    upstream_events: Vec<Value>,
-    downstream_events: Vec<Value>,
-    malformed: Vec<Value>,
-    upstream_event_bytes: usize,
-    downstream_event_bytes: usize,
-    upstream_sse_truncated: u64,
-    upstream_events_truncated: u64,
-    downstream_events_truncated: u64,
-    malformed_truncated: u64,
-    upstream_frames_truncated: u64,
-}
-
-impl Default for StreamTrafficCapture {
-    fn default() -> Self {
-        Self {
-            upstream_sse: Vec::with_capacity(MAX_SSE_CAPTURE_BYTES.min(64 * 1024)),
-            upstream_events: Vec::new(),
-            downstream_events: Vec::new(),
-            malformed: Vec::new(),
-            upstream_event_bytes: 0,
-            downstream_event_bytes: 0,
-            upstream_sse_truncated: 0,
-            upstream_events_truncated: 0,
-            downstream_events_truncated: 0,
-            malformed_truncated: 0,
-            upstream_frames_truncated: 0,
-        }
-    }
-}
-
-impl StreamTrafficCapture {
-    pub fn upstream_event(&mut self, event: Option<&str>, value: &Value) {
-        if crate::bounded_json_size(value, MAX_STREAM_CAPTURE_FRAME_BYTES)
-            .ok()
-            .flatten()
-            .is_none()
-        {
-            self.upstream_frames_truncated = self.upstream_frames_truncated.saturating_add(1);
-            return;
-        }
-        let value = redact_traffic(value);
-        let frame = serde_json::to_vec(&value).unwrap_or_default();
-        let event = event.unwrap_or("message");
-        let frame_len = event.len().saturating_add(frame.len()).saturating_add(16);
-        if frame_len > MAX_STREAM_CAPTURE_FRAME_BYTES {
-            self.upstream_frames_truncated = self.upstream_frames_truncated.saturating_add(1);
-        } else if self.upstream_sse.len().saturating_add(frame_len) <= MAX_SSE_CAPTURE_BYTES {
-            self.upstream_sse.extend_from_slice(b"event: ");
-            self.upstream_sse.extend_from_slice(event.as_bytes());
-            self.upstream_sse.extend_from_slice(b"\ndata: ");
-            self.upstream_sse.extend_from_slice(&frame);
-            self.upstream_sse.extend_from_slice(b"\n\n");
-        } else {
-            self.upstream_sse_truncated = self.upstream_sse_truncated.saturating_add(1);
-        }
-        self.push_event(true, serde_json::json!({"event":event,"data":value}));
-    }
-
-    pub fn malformed(&mut self, stage: &str, kind: &str) {
-        if self.malformed.len() < MAX_STREAM_CAPTURE_EVENTS {
-            self.malformed
-                .push(serde_json::json!({"stage":stage,"kind":kind}));
-        } else {
-            self.malformed_truncated = self.malformed_truncated.saturating_add(1);
-        }
-    }
-
-    pub fn downstream_event(&mut self, event: &str, data: Value) {
-        if crate::bounded_json_size(&data, MAX_STREAM_CAPTURE_EVENT_BYTES)
-            .ok()
-            .flatten()
-            .is_none()
-        {
-            self.downstream_events_truncated = self.downstream_events_truncated.saturating_add(1);
-            return;
-        }
-        self.push_event(
-            false,
-            serde_json::json!({"event":event,"data":redact_traffic(&data)}),
-        );
-    }
-
-    fn push_event(&mut self, upstream: bool, value: Value) {
-        let bytes = serde_json::to_vec(&value).map_or(0, |value| value.len());
-        let (events, total, truncated) = if upstream {
-            (
-                &mut self.upstream_events,
-                &mut self.upstream_event_bytes,
-                &mut self.upstream_events_truncated,
-            )
-        } else {
-            (
-                &mut self.downstream_events,
-                &mut self.downstream_event_bytes,
-                &mut self.downstream_events_truncated,
-            )
-        };
-        if events.len() < MAX_STREAM_CAPTURE_EVENTS
-            && total.saturating_add(bytes) <= MAX_STREAM_CAPTURE_EVENT_BYTES
-        {
-            *total += bytes;
-            events.push(value);
-        } else {
-            *truncated = truncated.saturating_add(1);
-        }
-    }
-
-    pub fn finish(self, traffic: &TrafficCapture, completion: Value) {
-        self.finish_named(traffic, completion, "061-grok-stream-summary");
-    }
-
-    pub fn finish_named(self, traffic: &TrafficCapture, completion: Value, summary_name: &str) {
-        if self.upstream_sse_truncated > 0
-            || self.upstream_events_truncated > 0
-            || self.downstream_events_truncated > 0
-            || self.malformed_truncated > 0
-            || self.upstream_frames_truncated > 0
-        {
-            // The detailed summary carries exact truncation counts. One omitted
-            // aggregate also makes the final diagnostic marker incomplete.
-            traffic.omit();
-        }
-        let upstream_event_count = self.upstream_events.len();
-        let downstream_event_count = self.downstream_events.len();
-        let upstream_sse_bytes = self.upstream_sse.len();
-        if upstream_sse_bytes > 0 {
-            // This private builder already redacted every event. Do not parse
-            // and redact its bounded safe mirror a second time.
-            traffic.enqueue(
-                "032-upstream-response-body.sse",
-                self.upstream_sse,
-                false,
-                false,
-            );
-        }
-        traffic.write_json(
-            "033-upstream-response-capture",
-            &serde_json::json!({
-                "truncated": self.upstream_sse_truncated > 0 || self.upstream_frames_truncated > 0 || self.upstream_events_truncated > 0,
-                "captured_bytes": upstream_sse_bytes,
-                "truncated_frames": self.upstream_sse_truncated,
-                "oversized_frames": self.upstream_frames_truncated,
-                "captured_events": self.upstream_events.len(),
-                "captured_event_bytes": self.upstream_event_bytes,
-                "truncated_events": self.upstream_events_truncated,
-                "malformed": self.malformed,
-                "truncated_malformed": self.malformed_truncated,
-            }),
-        );
-        for value in self.upstream_events {
-            traffic.write_json_event("040-upstream-event", &value);
-        }
-        for value in self.downstream_events {
-            traffic.write_json_event("050-downstream-event", &value);
-        }
-        traffic.write_json(
-            summary_name,
-            &serde_json::json!({
-                "completion": completion,
-                "upstream_sse": {
-                    "captured_bytes": upstream_sse_bytes,
-                    "truncated_frames": self.upstream_sse_truncated,
-                    "oversized_frames": self.upstream_frames_truncated,
-                },
-                "upstream_events": {
-                    "captured": upstream_event_count,
-                    "captured_bytes": self.upstream_event_bytes,
-                    "truncated": self.upstream_events_truncated,
-                },
-                "downstream_events": {
-                    "captured": downstream_event_count,
-                    "captured_bytes": self.downstream_event_bytes,
-                    "truncated": self.downstream_events_truncated,
-                },
-            }),
-        );
-    }
 }
 
 pub fn sanitize_path_part(input: &str) -> String {
@@ -528,16 +342,11 @@ fn looks_like_image_source(map: &Map<String, Value>) -> bool {
 fn redact_traffic_value(value: &Value) -> Value {
     match value {
         Value::String(s) => Value::String(format!("[redacted len={}]", s.len())),
-        // Structured values (e.g. Kimi's `{url: ...}` image_url) keep their
+        // Structured values (e.g. an object-shaped image_url) keep their
         // shape so captures stay parseable; only the payload leaves.
         Value::Object(_) | Value::Array(_) => redact_traffic(value),
         _ => Value::String("[redacted]".to_string()),
     }
-}
-
-#[allow(dead_code)]
-fn _provider_alias(_provider: &str) -> Option<AliasProvider> {
-    None
 }
 
 #[cfg(test)]
@@ -546,7 +355,8 @@ mod tests {
 
     #[test]
     fn capture_completion_marks_omitted_raw_and_oversized_records_incomplete() {
-        let writer = writer::pause_for_fixture();
+        let writer = writer::FixtureWriter::new();
+        let _scope = writer.enter();
         let temp = tempfile::tempdir().unwrap();
         let capture = test_capture(temp.path().to_path_buf());
         capture.write_text("malformed", "not-json access_token=do-not-copy");
@@ -556,10 +366,7 @@ mod tests {
         );
         assert_eq!(capture.progress.dropped.load(Ordering::Relaxed), 2);
         drop(capture);
-        drop(writer);
-        assert!(crate::logging::flush_diagnostics(
-            std::time::Duration::from_secs(2)
-        ));
+        writer.flush();
         let files: Vec<_> = std::fs::read_dir(temp.path())
             .unwrap()
             .map(|entry| entry.unwrap().path())
@@ -573,17 +380,15 @@ mod tests {
 
     #[test]
     fn accepted_capture_records_keep_ordinals_and_completion_order() {
-        let writer = writer::pause_for_fixture();
+        let writer = writer::FixtureWriter::new();
+        let _scope = writer.enter();
         let temp = tempfile::tempdir().unwrap();
         let capture = test_capture(temp.path().to_path_buf());
         capture.write_json("request", &serde_json::json!({"safe":1}));
         capture.write_json_event("event", &serde_json::json!({"safe":2}));
         assert_eq!(capture.progress.accepted.load(Ordering::Relaxed), 2);
         drop(capture);
-        drop(writer);
-        assert!(crate::logging::flush_diagnostics(
-            std::time::Duration::from_secs(2)
-        ));
+        writer.flush();
         assert!(temp.path().join("000001-request.json").exists());
         assert!(temp.path().join("events/000002-event.json").exists());
         let marker: Value = serde_json::from_slice(
@@ -595,15 +400,47 @@ mod tests {
     }
 
     #[test]
+    fn configured_capture_writes_redacted_transcript_to_state_directory() {
+        let writer = writer::FixtureWriter::new();
+        let _scope = writer.enter();
+        let temp = tempfile::tempdir().unwrap();
+        let settings =
+            crate::config::CodexRequestSettings::for_env(std::collections::HashMap::from([
+                ("CCP_CONFIG_DIR".into(), temp.path().display().to_string()),
+                ("CCP_TRAFFIC_LOG".into(), "1".into()),
+            ]));
+        let capture = settings
+            .sync_scope(|| {
+                create_traffic_capture(TrafficCaptureOptions {
+                    req_id: "req-1".into(),
+                    session_id: None,
+                    session_seq: Some(12),
+                    provider: Some("codex".into()),
+                    state_dir_override: Some(temp.path().to_path_buf()),
+                })
+            })
+            .expect("enabled capture");
+        let root = temp.path().join("traffic/no-session/000012-codex-req-1");
+        assert_eq!(capture.root(), root);
+        capture.write_bytes("032-upstream-response-body.sse", b"event: response.completed\ndata: {\"type\":\"response.completed\",\"refresh_token\":\"fixture-value\"}\n\n");
+        drop(capture);
+        writer.flush();
+
+        let transcript =
+            std::fs::read_to_string(root.join("000001-032-upstream-response-body.sse")).unwrap();
+        assert!(transcript.contains("response.completed"));
+        assert!(!transcript.contains("fixture-value"));
+        assert!(transcript.contains("redacted"));
+    }
+
+    #[test]
     fn raw_capture_cannot_bypass_structured_redaction() {
-        let writer = writer::pause_for_fixture();
+        let writer = writer::FixtureWriter::new();
+        let _scope = writer.enter();
         let temp = tempfile::tempdir().unwrap();
         let capture = test_capture(temp.path().to_path_buf());
         capture.write_bytes("response.sse", b"data: {\"access_token\":\"private-fixture\",\"encrypted_content\":\"opaque-fixture\"}\n\n");
-        drop(writer);
-        assert!(crate::logging::flush_diagnostics(
-            std::time::Duration::from_secs(2)
-        ));
+        writer.flush();
         let path = std::fs::read_dir(temp.path())
             .unwrap()
             .next()
@@ -796,7 +633,8 @@ mod tests {
 
     #[test]
     fn traffic_capture_redacts_proxy_signatures_at_json_boundary() {
-        let writer = writer::pause_for_fixture();
+        let writer = writer::FixtureWriter::new();
+        let _scope = writer.enter();
         // Exercise write_json_event (050 downstream) and write_json (010
         // incoming request) end to end, where redaction is actually applied.
         let temp = tempfile::TempDir::new().unwrap();
@@ -828,10 +666,7 @@ mod tests {
             }),
         );
 
-        drop(writer);
-        assert!(crate::logging::flush_diagnostics(
-            std::time::Duration::from_secs(2)
-        ));
+        writer.flush();
         let mut captured = String::new();
         for dir in [capture.root().to_path_buf(), capture.root().join("events")] {
             for entry in std::fs::read_dir(dir).unwrap() {

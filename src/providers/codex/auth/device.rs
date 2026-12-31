@@ -1,5 +1,6 @@
 use std::time::{Duration, Instant};
 
+use super::super::client::ProxyEnvironment;
 use super::constants::{CLIENT_ID, DEVICE_POLL_SAFETY_MARGIN_MS, ISSUER};
 use super::jwt::TokenResponse;
 
@@ -49,7 +50,7 @@ pub struct DeviceTokenPoll {
 
 pub struct DeviceAuthClient {
     issuer: String,
-    client: reqwest::blocking::Client,
+    client: anyhow::Result<reqwest::blocking::Client>,
     sleeper: Box<dyn Sleeper>,
     max_wait: Duration,
 }
@@ -60,15 +61,44 @@ impl DeviceAuthClient {
     }
 
     pub fn with_issuer(issuer: impl Into<String>) -> Self {
+        let client = ProxyEnvironment::try_from_env().and_then(|proxy| {
+            Ok(proxy
+                .apply_blocking(
+                    reqwest::blocking::Client::builder().timeout(Duration::from_secs(30)),
+                )
+                .build()?)
+        });
+        Self::with_client(issuer, client)
+    }
+
+    fn with_client(
+        issuer: impl Into<String>,
+        client: anyhow::Result<reqwest::blocking::Client>,
+    ) -> Self {
         Self {
             issuer: issuer.into(),
-            client: reqwest::blocking::Client::builder()
-                .timeout(Duration::from_secs(30))
-                .build()
-                .unwrap_or_default(),
+            client,
             sleeper: Box::new(StdSleeper),
             max_wait: MAX_DEVICE_POLL_WAIT,
         }
+    }
+
+    fn client(&self) -> anyhow::Result<&reqwest::blocking::Client> {
+        self.client
+            .as_ref()
+            .map_err(|error| anyhow::anyhow!("{error}"))
+    }
+
+    #[cfg(test)]
+    fn with_test_issuer(issuer: impl Into<String>) -> Self {
+        Self::with_client(
+            issuer,
+            Ok(reqwest::blocking::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(30))
+                .build()
+                .unwrap()),
+        )
     }
 
     #[cfg(test)]
@@ -80,7 +110,7 @@ impl DeviceAuthClient {
     pub fn init(&self) -> Result<DeviceInit, anyhow::Error> {
         let body = serde_json::json!({ "client_id": CLIENT_ID });
         let resp = self
-            .client
+            .client()?
             .post(format!("{}/api/accounts/deviceauth/usercode", self.issuer))
             .json(&body)
             .send()
@@ -108,7 +138,7 @@ impl DeviceAuthClient {
             "user_code": user_code,
         });
         let resp = self
-            .client
+            .client()?
             .post(format!("{}/api/accounts/deviceauth/token", self.issuer))
             .json(&body)
             .send()
@@ -144,7 +174,7 @@ impl DeviceAuthClient {
             ("code_verifier", code_verifier),
         ];
         let resp = self
-            .client
+            .client()?
             .post(format!("{}/oauth/token", self.issuer))
             .form(&form)
             .send()
@@ -398,7 +428,7 @@ mod tests {
     fn device_flow_success_after_pending() {
         let _guard = device_flow_test_lock();
         let server = MockDeviceServer::new(DeviceScenario::SuccessAfterPending);
-        let client = DeviceAuthClient::with_issuer(server.url());
+        let client = DeviceAuthClient::with_test_issuer(server.url());
         let tokens = client.run().unwrap();
         assert_eq!(tokens.access_token, "at_1");
         assert_eq!(tokens.refresh_token, "rt_1");
@@ -411,7 +441,7 @@ mod tests {
     fn device_flow_reports_init_failure() {
         let _guard = device_flow_test_lock();
         let server = MockDeviceServer::new(DeviceScenario::InitFailure);
-        let err = DeviceAuthClient::with_issuer(server.url())
+        let err = DeviceAuthClient::with_test_issuer(server.url())
             .run()
             .unwrap_err();
         assert!(
@@ -425,7 +455,7 @@ mod tests {
     fn device_flow_reports_poll_failure() {
         let _guard = device_flow_test_lock();
         let server = MockDeviceServer::new(DeviceScenario::PollFailure);
-        let err = DeviceAuthClient::with_issuer(server.url())
+        let err = DeviceAuthClient::with_test_issuer(server.url())
             .run()
             .unwrap_err();
         assert!(
@@ -440,7 +470,7 @@ mod tests {
     fn device_flow_reports_token_exchange_failure() {
         let _guard = device_flow_test_lock();
         let server = MockDeviceServer::new(DeviceScenario::TokenExchangeFailure);
-        let err = DeviceAuthClient::with_issuer(server.url())
+        let err = DeviceAuthClient::with_test_issuer(server.url())
             .run()
             .unwrap_err();
         assert!(
@@ -458,10 +488,11 @@ mod tests {
         let server = MockDeviceServer::new(DeviceScenario::InitThenTimeout);
         let client = DeviceAuthClient {
             issuer: server.url().to_string(),
-            client: reqwest::blocking::Client::builder()
+            client: Ok(reqwest::blocking::Client::builder()
+                .no_proxy()
                 .timeout(Duration::from_secs(5))
                 .build()
-                .unwrap(),
+                .unwrap()),
             sleeper: Box::new(MockSleeper::default()),
             max_wait: Duration::from_millis(100),
         };
@@ -522,10 +553,11 @@ mod tests {
         let sleeper = MockSleeper::default();
         let client = DeviceAuthClient {
             issuer: server.url.clone(),
-            client: reqwest::blocking::Client::builder()
+            client: Ok(reqwest::blocking::Client::builder()
+                .no_proxy()
                 .timeout(Duration::from_secs(5))
                 .build()
-                .unwrap(),
+                .unwrap()),
             sleeper: Box::new(sleeper),
             max_wait: Duration::from_secs(30),
         };
@@ -584,10 +616,11 @@ mod tests {
         let sleeper = MockSleeper::default();
         let client = DeviceAuthClient {
             issuer: server.url.clone(),
-            client: reqwest::blocking::Client::builder()
+            client: Ok(reqwest::blocking::Client::builder()
+                .no_proxy()
                 .timeout(Duration::from_secs(5))
                 .build()
-                .unwrap(),
+                .unwrap()),
             sleeper: Box::new(sleeper),
             max_wait: Duration::from_secs(30),
         };

@@ -8,9 +8,8 @@ use axum::response::IntoResponse;
 use claude_code_proxy::{
     MessagesRequest,
     anthropic::MAX_ANTHROPIC_REQUEST_BYTES,
-    config::AliasProvider,
     monitor::{MonitorHandle, RequestStatus},
-    provider::{CliHandlers, Generation, GenerationBody, Provider, ProviderError, RequestContext},
+    provider::{MessagesHandler, RequestContext},
     registry::Registry,
     request_identity::ConversationIdentity,
     server::{
@@ -23,7 +22,6 @@ use std::sync::{Arc, Mutex};
 use tower::util::ServiceExt;
 
 struct PendingMessagesProvider {
-    name: &'static str,
     delay: std::time::Duration,
     status: StatusCode,
     payload: &'static str,
@@ -39,17 +37,7 @@ impl Drop for ProviderFutureCleanup {
 }
 
 #[async_trait]
-impl Provider for PendingMessagesProvider {
-    fn name(&self) -> &'static str {
-        self.name
-    }
-    fn supported_models(&self) -> Vec<String> {
-        vec!["pending-model".into()]
-    }
-    fn cli(&self) -> &'static dyn CliHandlers {
-        &FAKE_CLI
-    }
-
+impl MessagesHandler for PendingMessagesProvider {
     async fn handle_messages(
         &self,
         _body: MessagesRequest,
@@ -85,7 +73,6 @@ impl Provider for PendingMessagesProvider {
 }
 
 fn pending_messages_app(
-    name: &'static str,
     delay: u64,
     status: StatusCode,
     payload: &'static str,
@@ -93,20 +80,14 @@ fn pending_messages_app(
     finished: Arc<std::sync::atomic::AtomicUsize>,
 ) -> axum::Router {
     app_with_monitor(
-        Arc::new(Registry::from_providers(
-            if name == "codex" {
-                AliasProvider::Codex
-            } else {
-                AliasProvider::Kimi
-            },
-            vec![Arc::new(PendingMessagesProvider {
-                name,
+        Arc::new(Registry::with_messages_handler_for_tests(Arc::new(
+            PendingMessagesProvider {
                 delay: std::time::Duration::from_secs(delay),
                 status,
                 payload,
                 finished,
-            }) as Arc<dyn Provider>],
-        )),
+            },
+        ))),
         Some(monitor),
     )
 }
@@ -114,7 +95,7 @@ fn pending_messages_app(
 fn pending_messages_request() -> Request<Body> {
     Request::builder().method(Method::POST).uri("/v1/messages")
         .header("content-type", "application/json")
-        .body(Body::from(r#"{"model":"pending-model","stream":true,"max_tokens":100,"messages":[{"role":"user","content":"hello"}]}"#))
+        .body(Body::from(r#"{"model":"gpt-5.5","stream":true,"max_tokens":100,"messages":[{"role":"user","content":"hello"}]}"#))
         .unwrap()
 }
 
@@ -125,7 +106,7 @@ fn pending_compact_request(stream: bool) -> Request<Body> {
         .header("content-type", "application/json")
         .body(Body::from(
             json!({
-                "model": "pending-model", "stream": stream, "max_tokens": 100,
+                "model": "gpt-5.5", "stream": stream, "max_tokens": 100,
                 "system": "You are a helpful AI assistant tasked with summarizing conversations",
                 "messages": [{"role": "user", "content": "Keep the user's focus"}]
             })
@@ -135,7 +116,7 @@ fn pending_compact_request(stream: bool) -> Request<Body> {
 }
 
 const ORIGINAL_PENDING_SSE: &str = concat!(
-    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_pending\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"pending-model\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":3,\"output_tokens\":0}}}\n\n",
+    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_pending\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"gpt-5.5\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":3,\"output_tokens\":0}}}\n\n",
     "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
     "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"<summary>Original summary</summary>\"}}\n\n",
     "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
@@ -153,7 +134,6 @@ async fn pending_compact_starts_sse_without_waiting_for_provider() {
     use std::time::Duration;
     let monitor = MonitorHandle::new(10);
     let app = pending_messages_app(
-        "codex",
         400,
         StatusCode::OK,
         ORIGINAL_PENDING_SSE,
@@ -210,33 +190,26 @@ async fn pending_compact_starts_sse_without_waiting_for_provider() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn pending_other_requests_keep_initial_heartbeat_delay() {
+async fn pending_ordinary_requests_keep_initial_heartbeat_delay() {
     use futures_util::FutureExt;
     use std::time::Duration;
-    for (name, compact) in [("codex", false), ("kimi", true)] {
-        let app = pending_messages_app(
-            name,
-            400,
-            StatusCode::OK,
-            ORIGINAL_PENDING_SSE,
-            MonitorHandle::new(10),
-            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        );
-        let response = app.oneshot(if compact {
-            pending_compact_request(true)
-        } else {
-            pending_messages_request()
-        });
-        tokio::pin!(response);
-        assert!(response.as_mut().now_or_never().is_none());
-        tokio::time::advance(Duration::from_secs(14)).await;
-        assert!(response.as_mut().now_or_never().is_none());
-        tokio::time::advance(Duration::from_secs(1)).await;
-        assert_eq!(
-            response.await.unwrap().headers()["content-type"],
-            "text/event-stream"
-        );
-    }
+    let app = pending_messages_app(
+        400,
+        StatusCode::OK,
+        ORIGINAL_PENDING_SSE,
+        MonitorHandle::new(10),
+        Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    );
+    let response = app.oneshot(pending_messages_request());
+    tokio::pin!(response);
+    assert!(response.as_mut().now_or_never().is_none());
+    tokio::time::advance(Duration::from_secs(14)).await;
+    assert!(response.as_mut().now_or_never().is_none());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(
+        response.await.unwrap().headers()["content-type"],
+        "text/event-stream"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -245,7 +218,6 @@ async fn pending_compact_nonstream_waits_for_original_json_response() {
     use std::time::Duration;
     const JSON: &str = r#"{"id":"msg_original","type":"message","content":[{"type":"text","text":"<summary>Original summary</summary>"}]}"#;
     let app = pending_messages_app(
-        "codex",
         400,
         StatusCode::OK,
         JSON,
@@ -276,7 +248,6 @@ async fn pending_provider_stream_survives_six_minutes_then_forwards_original_sse
     use std::time::Duration;
     let monitor = MonitorHandle::new(10);
     let app = pending_messages_app(
-        "kimi",
         400,
         StatusCode::OK,
         ORIGINAL_PENDING_SSE,
@@ -322,16 +293,16 @@ async fn pending_provider_stream_survives_six_minutes_then_forwards_original_sse
 
 #[tokio::test(start_paused = true)]
 async fn pending_provider_fast_response_preserves_http_status_headers_and_body() {
-    check_pending_fast_response("kimi", false, true).await;
+    check_pending_fast_response(false, true).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn pending_compact_fast_response_preserves_http_status_headers_and_body() {
-    check_pending_fast_response("codex", true, true).await;
-    check_pending_fast_response("codex", true, false).await;
+    check_pending_fast_response(true, true).await;
+    check_pending_fast_response(true, false).await;
 }
 
-async fn check_pending_fast_response(name: &'static str, compact: bool, stream: bool) {
+async fn check_pending_fast_response(compact: bool, stream: bool) {
     for (status, payload, content_type) in [
         (
             StatusCode::UNAUTHORIZED,
@@ -341,7 +312,6 @@ async fn check_pending_fast_response(name: &'static str, compact: bool, stream: 
         (StatusCode::OK, ORIGINAL_PENDING_SSE, "text/event-stream"),
     ] {
         let app = pending_messages_app(
-            name,
             0,
             status,
             payload,
@@ -371,15 +341,15 @@ async fn check_pending_fast_response(name: &'static str, compact: bool, stream: 
 
 #[tokio::test(start_paused = true)]
 async fn pending_provider_slow_error_is_typed_sse_and_remains_failed() {
-    check_pending_slow_error("kimi", false).await;
+    check_pending_slow_error(false).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn pending_compact_slow_error_is_typed_sse_and_remains_failed() {
-    check_pending_slow_error("codex", true).await;
+    check_pending_slow_error(true).await;
 }
 
-async fn check_pending_slow_error(name: &'static str, compact: bool) {
+async fn check_pending_slow_error(compact: bool) {
     use http_body_util::BodyExt;
     use std::time::Duration;
     for (status, payload, expected, message) in [
@@ -398,7 +368,6 @@ async fn check_pending_slow_error(name: &'static str, compact: bool) {
     ] {
         let monitor = MonitorHandle::new(10);
         let app = pending_messages_app(
-            name,
             30,
             StatusCode::from_u16(status).unwrap(),
             payload,
@@ -440,22 +409,21 @@ async fn check_pending_slow_error(name: &'static str, compact: bool) {
 
 #[tokio::test(start_paused = true)]
 async fn pending_provider_body_drop_cancels_provider_future_and_monitor_once() {
-    check_pending_body_drop("kimi", false).await;
+    check_pending_body_drop(false).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn pending_compact_body_drop_cancels_provider() {
-    check_pending_body_drop("codex", true).await;
+    check_pending_body_drop(true).await;
 }
 
-async fn check_pending_body_drop(name: &'static str, compact: bool) {
+async fn check_pending_body_drop(compact: bool) {
     use http_body_util::BodyExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     let monitor = MonitorHandle::new(10);
     let finished = Arc::new(AtomicUsize::new(0));
     let app = pending_messages_app(
-        name,
         400,
         StatusCode::OK,
         ORIGINAL_PENDING_SSE,
@@ -500,173 +468,6 @@ fn body_string(json: &str) -> Body {
     Body::from(json.to_string())
 }
 
-struct FakeCli;
-
-impl CliHandlers for FakeCli {
-    fn login(&self) -> anyhow::Result<()> {
-        Ok(())
-    }
-
-    fn device(&self) -> anyhow::Result<()> {
-        Ok(())
-    }
-
-    fn status(&self) -> anyhow::Result<()> {
-        Ok(())
-    }
-
-    fn logout(&self) -> anyhow::Result<()> {
-        Ok(())
-    }
-}
-
-static FAKE_CLI: FakeCli = FakeCli;
-
-struct FakeProvider {
-    name: &'static str,
-    models: Vec<String>,
-}
-
-#[async_trait]
-impl Provider for FakeProvider {
-    fn name(&self) -> &'static str {
-        self.name
-    }
-
-    fn supported_models(&self) -> Vec<String> {
-        self.models.clone()
-    }
-
-    fn cli(&self) -> &'static dyn CliHandlers {
-        &FAKE_CLI
-    }
-
-    async fn handle_messages(
-        &self,
-        _body: MessagesRequest,
-        _ctx: RequestContext,
-    ) -> axum::response::Response {
-        (StatusCode::NOT_IMPLEMENTED, "unused").into_response()
-    }
-
-    async fn handle_count_tokens(
-        &self,
-        _body: MessagesRequest,
-        _ctx: RequestContext,
-    ) -> axum::response::Response {
-        (StatusCode::NOT_IMPLEMENTED, "unused").into_response()
-    }
-
-    async fn generate_anthropic_stream(
-        &self,
-        body: MessagesRequest,
-        _ctx: RequestContext,
-    ) -> Result<Generation, ProviderError> {
-        let model = body.model.unwrap_or_default();
-        let sse = format!(
-            "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_fake\",\"model\":{model:?},\"usage\":{{\"input_tokens\":2}}}}}}\n\nevent: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\nevent: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"{name}\"}}}}\n\nevent: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\nevent: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{{\"output_tokens\":1}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n",
-            name = self.name,
-        );
-        Ok(Generation {
-            body: GenerationBody::BufferedSse(sse.into()),
-            resolved_model: model,
-        })
-    }
-}
-
-struct TranslatingProvider {
-    name: &'static str,
-    model: &'static str,
-    captured: Arc<Mutex<Option<Value>>>,
-}
-
-#[async_trait]
-impl Provider for TranslatingProvider {
-    fn name(&self) -> &'static str {
-        self.name
-    }
-
-    fn supported_models(&self) -> Vec<String> {
-        vec![self.model.to_string()]
-    }
-
-    fn cli(&self) -> &'static dyn CliHandlers {
-        &FAKE_CLI
-    }
-
-    async fn handle_messages(
-        &self,
-        _body: MessagesRequest,
-        _ctx: RequestContext,
-    ) -> axum::response::Response {
-        (StatusCode::NOT_IMPLEMENTED, "unused").into_response()
-    }
-
-    async fn handle_count_tokens(
-        &self,
-        _body: MessagesRequest,
-        _ctx: RequestContext,
-    ) -> axum::response::Response {
-        (StatusCode::NOT_IMPLEMENTED, "unused").into_response()
-    }
-
-    async fn generate_anthropic_stream(
-        &self,
-        body: MessagesRequest,
-        _ctx: RequestContext,
-    ) -> Result<Generation, ProviderError> {
-        let translated = match self.name {
-            "kimi" => serde_json::to_value(
-                claude_code_proxy::providers::kimi::translate::request::translate_request(
-                    &body,
-                    claude_code_proxy::providers::kimi::translate::request::TranslateOptions {
-                        session_id: None,
-                    },
-                )
-                .unwrap(),
-            )
-            .unwrap(),
-            "grok" => serde_json::to_value(
-                claude_code_proxy::providers::grok::translate::request::translate_request(
-                    &body,
-                    self.model.to_string(),
-                )
-                .unwrap(),
-            )
-            .unwrap(),
-            _ => unreachable!(),
-        };
-        *self.captured.lock().unwrap() = Some(translated);
-        let sse = concat!(
-            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_fake\",\"model\":\"test\",\"usage\":{\"input_tokens\":1}}}\n\n",
-            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
-            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
-            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
-            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
-            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
-        );
-        Ok(Generation {
-            body: GenerationBody::BufferedSse(sse.into()),
-            resolved_model: self.model.to_string(),
-        })
-    }
-}
-
-fn translating_registry(
-    name: &'static str,
-    model: &'static str,
-    captured: Arc<Mutex<Option<Value>>>,
-) -> Arc<Registry> {
-    Arc::new(Registry::from_providers(
-        AliasProvider::Kimi,
-        vec![Arc::new(TranslatingProvider {
-            name,
-            model,
-            captured,
-        }) as Arc<dyn Provider>],
-    ))
-}
-
 type CapturedIdentity = (Option<ConversationIdentity>, Option<String>);
 
 struct IdentityCaptureProvider {
@@ -678,19 +479,7 @@ struct RequestCaptureProvider {
 }
 
 #[async_trait]
-impl Provider for RequestCaptureProvider {
-    fn name(&self) -> &'static str {
-        "codex"
-    }
-
-    fn supported_models(&self) -> Vec<String> {
-        vec!["gpt-5.5".to_string()]
-    }
-
-    fn cli(&self) -> &'static dyn CliHandlers {
-        &FAKE_CLI
-    }
-
+impl MessagesHandler for RequestCaptureProvider {
     async fn handle_messages(
         &self,
         body: MessagesRequest,
@@ -710,19 +499,7 @@ impl Provider for RequestCaptureProvider {
 }
 
 #[async_trait]
-impl Provider for IdentityCaptureProvider {
-    fn name(&self) -> &'static str {
-        "codex"
-    }
-
-    fn supported_models(&self) -> Vec<String> {
-        vec!["gpt-5.5".to_string(), "gpt-6-luna".to_string()]
-    }
-
-    fn cli(&self) -> &'static dyn CliHandlers {
-        &FAKE_CLI
-    }
-
+impl MessagesHandler for IdentityCaptureProvider {
     async fn handle_messages(
         &self,
         _body: MessagesRequest,
@@ -753,26 +530,6 @@ impl Provider for IdentityCaptureProvider {
     }
 }
 
-fn routed_registry() -> Arc<Registry> {
-    Arc::new(Registry::from_providers(
-        AliasProvider::Kimi,
-        vec![
-            Arc::new(FakeProvider {
-                name: "kimi",
-                models: vec!["kimi-k2.6".to_string()],
-            }) as Arc<dyn Provider>,
-            Arc::new(FakeProvider {
-                name: "grok",
-                models: vec!["grok-4.5".to_string()],
-            }),
-            Arc::new(FakeProvider {
-                name: "cursor",
-                models: vec!["cursor".to_string()],
-            }),
-        ],
-    ))
-}
-
 async fn call_identity_ingress(
     app: &axum::Router,
     path: &str,
@@ -798,10 +555,9 @@ async fn messages_ingress_forwards_only_strict_conversation_identity() {
     let captured = Arc::new(Mutex::new(Vec::new()));
     let provider = Arc::new(IdentityCaptureProvider {
         captured: captured.clone(),
-    }) as Arc<dyn Provider>;
-    let app = app(Arc::new(Registry::from_providers(
-        AliasProvider::Codex,
-        [provider],
+    }) as Arc<dyn MessagesHandler>;
+    let app = app(Arc::new(Registry::with_messages_handler_for_tests(
+        provider,
     )));
     let normal_body = || {
         json!({
@@ -941,7 +697,7 @@ async fn invalid_bind_address_is_actionable() {
 
 #[tokio::test]
 async fn healthz_returns_ok() {
-    let app = app(Arc::new(Registry::with_default_alias()));
+    let app = app(Arc::new(Registry::default()));
     let response = app
         .oneshot(
             Request::builder()
@@ -964,7 +720,7 @@ async fn healthz_returns_ok() {
 
 #[tokio::test]
 async fn invalid_json_request_is_json_error() {
-    let app = app(Arc::new(Registry::with_default_alias()));
+    let app = app(Arc::new(Registry::default()));
     let response = app
         .oneshot(
             Request::builder()
@@ -994,12 +750,11 @@ async fn message_thread_response(
     MonitorHandle,
 ) {
     let captured = Arc::new(Mutex::new(Vec::new()));
-    let registry = Arc::new(Registry::from_providers(
-        AliasProvider::Codex,
-        [Arc::new(RequestCaptureProvider {
+    let registry = Arc::new(Registry::with_messages_handler_for_tests(Arc::new(
+        RequestCaptureProvider {
             captured: captured.clone(),
-        }) as Arc<dyn Provider>],
-    ));
+        },
+    )));
     let monitor = MonitorHandle::new(10);
     let response = app_with_monitor(registry, Some(monitor.clone()))
         .oneshot(
@@ -1166,7 +921,7 @@ async fn message_thread_absent_tool_result_dispatches_unchanged() {
 
 #[tokio::test]
 async fn empty_body_is_invalid_json() {
-    let app = app(Arc::new(Registry::with_default_alias()));
+    let app = app(Arc::new(Registry::default()));
     let response = app
         .oneshot(
             Request::builder()
@@ -1182,7 +937,7 @@ async fn empty_body_is_invalid_json() {
 
 #[tokio::test]
 async fn unknown_model_returns_400_with_summary() {
-    let app = app(Arc::new(Registry::with_default_alias()));
+    let app = app(Arc::new(Registry::default()));
     let response = app
         .oneshot(
             Request::builder()
@@ -1239,12 +994,11 @@ async fn messages_response(app: axum::Router, model: &str) -> axum::response::Re
 #[tokio::test]
 async fn successful_response_carries_a_request_id() {
     let registry = || {
-        Arc::new(Registry::from_providers(
-            AliasProvider::Codex,
-            [Arc::new(IdentityCaptureProvider {
+        Arc::new(Registry::with_messages_handler_for_tests(Arc::new(
+            IdentityCaptureProvider {
                 captured: Arc::new(Mutex::new(Vec::new())),
-            }) as Arc<dyn Provider>],
-        ))
+            },
+        )))
     };
     let first = messages_response(app(registry()), "gpt-5.5").await;
     let second = messages_response(app(registry()), "gpt-5.5").await;
@@ -1258,8 +1012,7 @@ async fn successful_response_carries_a_request_id() {
 // the record most worth correlating with a proxy log.
 #[tokio::test]
 async fn rejected_request_carries_a_request_id() {
-    let response =
-        messages_response(app(Arc::new(Registry::with_default_alias())), "not-a-model").await;
+    let response = messages_response(app(Arc::new(Registry::default())), "not-a-model").await;
 
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert!(!request_id(&response).is_empty());
@@ -1269,7 +1022,13 @@ async fn rejected_request_carries_a_request_id() {
 // return path than a success.
 #[tokio::test]
 async fn provider_failure_response_carries_a_request_id() {
-    let response = messages_response(app(routed_registry()), "kimi-k2.6").await;
+    let registry = Registry::with_messages_handler_for_tests(Arc::new(PendingMessagesProvider {
+        delay: std::time::Duration::ZERO,
+        status: StatusCode::NOT_IMPLEMENTED,
+        payload: r#"{"type":"error","error":{"type":"api_error","message":"mock failure"}}"#,
+        finished: Arc::default(),
+    }));
+    let response = messages_response(app(Arc::new(registry)), "gpt-5.5").await;
 
     assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
     assert!(!request_id(&response).is_empty());
@@ -1277,7 +1036,7 @@ async fn provider_failure_response_carries_a_request_id() {
 
 #[tokio::test]
 async fn missing_model_returns_400() {
-    let app = app(Arc::new(Registry::with_default_alias()));
+    let app = app(Arc::new(Registry::default()));
     let response = app
         .oneshot(
             Request::builder()
@@ -1330,7 +1089,7 @@ fn padded_messages_body_without_model(total_len: usize) -> String {
 async fn messages_body_over_16mib_clears_size_gate() {
     const OLD_LIMIT: usize = 16 * 1024 * 1024;
     const { assert!(MAX_ANTHROPIC_REQUEST_BYTES > OLD_LIMIT) };
-    let app = app(Arc::new(Registry::with_default_alias()));
+    let app = app(Arc::new(Registry::default()));
     let response = app
         .oneshot(
             Request::builder()
@@ -1356,7 +1115,7 @@ async fn messages_body_over_16mib_clears_size_gate() {
 
 #[tokio::test]
 async fn messages_body_at_limit_clears_size_gate() {
-    let app = app(Arc::new(Registry::with_default_alias()));
+    let app = app(Arc::new(Registry::default()));
     let response = app
         .oneshot(
             Request::builder()
@@ -1383,7 +1142,7 @@ async fn messages_body_at_limit_clears_size_gate() {
 #[tokio::test]
 async fn anthropic_bodies_over_limit_return_request_too_large() {
     for path in ["/v1/messages", "/v1/messages/count_tokens"] {
-        let response = app(Arc::new(Registry::with_default_alias()))
+        let response = app(Arc::new(Registry::default()))
             .oneshot(
                 Request::builder()
                     .method(Method::POST)
@@ -1408,7 +1167,7 @@ async fn known_model_reaches_codex_provider() {
     if isolated_codex::rerun_without_credentials("known_model_reaches_codex_provider") {
         return;
     }
-    let app = app(Arc::new(Registry::with_default_alias()));
+    let app = app(Arc::new(Registry::default()));
     let response = app
         .oneshot(
             Request::builder()
@@ -1437,16 +1196,17 @@ async fn known_model_reaches_codex_provider() {
 #[test]
 fn known_codex_models_are_registered() {
     // Routing is local; sending a generation here could use the developer's auth.
-    let registry = Registry::with_default_alias();
     for model in ["gpt-5.4", "gpt-6.1-terra", "gpt-6.1-terra-fast"] {
-        let provider = registry.provider_for_model(model, None).unwrap();
-        assert_eq!(provider.name(), "codex", "{model}");
+        assert!(
+            claude_code_proxy::registry::supports_model(model),
+            "{model}"
+        );
     }
 }
 
 #[tokio::test]
 async fn count_tokens_routes_to_provider() {
-    let app = app(Arc::new(Registry::with_default_alias()));
+    let app = app(Arc::new(Registry::default()));
     let response = app
         .oneshot(
             Request::builder()
@@ -1471,7 +1231,7 @@ async fn count_tokens_routes_to_provider() {
 
 #[tokio::test]
 async fn context_window_hint_is_removed_before_provider_dispatch() {
-    let app = app(Arc::new(Registry::with_default_alias()));
+    let app = app(Arc::new(Registry::default()));
     let response = app
         .oneshot(
             Request::builder()
@@ -1491,7 +1251,7 @@ async fn context_window_hint_is_removed_before_provider_dispatch() {
 
 #[tokio::test]
 async fn opus_5_alias_routes_to_provider() {
-    let app = app(Arc::new(Registry::with_default_alias()));
+    let app = app(Arc::new(Registry::default()));
     let response = app
         .oneshot(
             Request::builder()
@@ -1516,7 +1276,7 @@ async fn image_routes_reject_variations_wrong_media_and_oversized_generation() {
         images_api: true,
         transcriptions_api: false,
     };
-    let variation = app_with_features(Arc::new(Registry::with_default_alias()), None, features)
+    let variation = app_with_features(Arc::new(Registry::default()), None, features)
         .oneshot(
             Request::builder()
                 .method(Method::POST)
@@ -1528,7 +1288,7 @@ async fn image_routes_reject_variations_wrong_media_and_oversized_generation() {
         .unwrap();
     assert_eq!(variation.status(), StatusCode::NOT_FOUND);
 
-    let wrong_media = app_with_features(Arc::new(Registry::with_default_alias()), None, features)
+    let wrong_media = app_with_features(Arc::new(Registry::default()), None, features)
         .oneshot(
             Request::builder()
                 .method(Method::POST)
@@ -1541,7 +1301,7 @@ async fn image_routes_reject_variations_wrong_media_and_oversized_generation() {
         .unwrap();
     assert_eq!(wrong_media.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
 
-    let oversized = app_with_features(Arc::new(Registry::with_default_alias()), None, features)
+    let oversized = app_with_features(Arc::new(Registry::default()), None, features)
         .oneshot(
             Request::builder()
                 .method(Method::POST)
@@ -1556,10 +1316,10 @@ async fn image_routes_reject_variations_wrong_media_and_oversized_generation() {
 }
 
 #[tokio::test]
-async fn monitor_tracks_image_endpoint_without_session_affinity() {
+async fn monitor_tracks_image_endpoint_without_session_sequence() {
     let monitor = MonitorHandle::new(10);
     let app = app_with_features(
-        Arc::new(Registry::with_default_alias()),
+        Arc::new(Registry::default()),
         Some(monitor.clone()),
         AppFeatures {
             responses_api: false,
@@ -1594,7 +1354,7 @@ async fn monitor_tracks_image_endpoint_without_session_affinity() {
 #[tokio::test]
 async fn image_edit_accepts_multipart_and_validates_fields() {
     let app = app_with_features(
-        Arc::new(Registry::with_default_alias()),
+        Arc::new(Registry::default()),
         None,
         AppFeatures {
             responses_api: false,
@@ -1640,7 +1400,7 @@ async fn image_edit_accepts_multipart_and_validates_fields() {
 #[tokio::test]
 async fn image_routes_are_independently_opt_in() {
     let disabled = app_with_features(
-        Arc::new(Registry::with_default_alias()),
+        Arc::new(Registry::default()),
         None,
         AppFeatures {
             responses_api: false,
@@ -1662,7 +1422,7 @@ async fn image_routes_are_independently_opt_in() {
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 
     let enabled = app_with_features(
-        Arc::new(Registry::with_default_alias()),
+        Arc::new(Registry::default()),
         None,
         AppFeatures {
             responses_api: false,
@@ -1687,7 +1447,7 @@ async fn image_routes_are_independently_opt_in() {
 #[tokio::test]
 async fn transcription_route_is_independently_opt_in_and_validates_multipart() {
     let disabled = app_with_features(
-        Arc::new(Registry::with_default_alias()),
+        Arc::new(Registry::default()),
         None,
         AppFeatures {
             responses_api: false,
@@ -1708,7 +1468,7 @@ async fn transcription_route_is_independently_opt_in_and_validates_multipart() {
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 
     let enabled = app_with_features(
-        Arc::new(Registry::with_default_alias()),
+        Arc::new(Registry::default()),
         None,
         AppFeatures {
             responses_api: false,
@@ -1747,7 +1507,7 @@ async fn transcription_route_is_independently_opt_in_and_validates_multipart() {
 #[tokio::test]
 async fn transcription_route_rejects_non_audio_uploads() {
     let app = app_with_features(
-        Arc::new(Registry::with_default_alias()),
+        Arc::new(Registry::default()),
         None,
         AppFeatures {
             responses_api: false,
@@ -1778,7 +1538,7 @@ async fn transcription_route_rejects_non_audio_uploads() {
 
 #[tokio::test]
 async fn native_responses_route_is_disabled_by_default_option() {
-    let app = app_with_options(Arc::new(Registry::with_default_alias()), None, false);
+    let app = app_with_options(Arc::new(Registry::default()), None, false);
     let response = app
         .oneshot(
             Request::builder()
@@ -1796,7 +1556,7 @@ async fn native_responses_route_is_disabled_by_default_option() {
 
 #[tokio::test]
 async fn enabled_native_responses_route_uses_openai_errors() {
-    let app = app_with_options(Arc::new(Registry::with_default_alias()), None, true);
+    let app = app_with_options(Arc::new(Registry::default()), None, true);
     let response = app
         .oneshot(
             Request::builder()
@@ -1822,7 +1582,7 @@ async fn enabled_native_responses_route_uses_openai_errors() {
 
 #[tokio::test]
 async fn chat_completions_route_uses_responses_api_gate() {
-    let disabled = app_with_options(Arc::new(Registry::with_default_alias()), None, false);
+    let disabled = app_with_options(Arc::new(Registry::default()), None, false);
     let response = disabled
         .oneshot(
             Request::builder()
@@ -1838,7 +1598,7 @@ async fn chat_completions_route_uses_responses_api_gate() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 
-    let enabled = app_with_options(Arc::new(Registry::with_default_alias()), None, true);
+    let enabled = app_with_options(Arc::new(Registry::default()), None, true);
     let response = enabled
         .oneshot(
             Request::builder()
@@ -1862,172 +1622,17 @@ async fn chat_completions_route_uses_responses_api_gate() {
 }
 
 #[tokio::test]
-async fn openai_routes_select_non_codex_providers_and_aliases() {
-    for (uri, request, expected) in [
-        (
-            "/v1/chat/completions",
-            json!({"model":"kimi-k2.6","messages":[{"role":"user","content":"hello"}]}),
-            "kimi",
-        ),
-        (
-            "/v1/responses",
-            json!({"model":"grok-4.5","input":"hello"}),
-            "grok",
-        ),
-        (
-            "/v1/chat/completions",
-            json!({"model":"cursor:gpt-5.5","messages":[{"role":"user","content":"hello"}]}),
-            "cursor",
-        ),
-        (
-            "/v1/responses",
-            json!({"model":"sonnet","input":"hello"}),
-            "kimi",
-        ),
-    ] {
-        let response = app_with_options(routed_registry(), None, true)
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri(uri)
-                    .header("content-type", "application/json")
-                    .body(body_string(&request.to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK, "{uri} {request}");
-        let value: Value = serde_json::from_slice(
-            &axum::body::to_bytes(response.into_body(), usize::MAX)
-                .await
-                .unwrap(),
-        )
-        .unwrap();
-        let text = if uri.ends_with("responses") {
-            value["output"][0]["content"][0]["text"].as_str()
-        } else {
-            value["choices"][0]["message"]["content"].as_str()
-        };
-        assert_eq!(text, Some(expected));
-    }
-}
-
-#[tokio::test]
-async fn openai_routes_preserve_serial_tool_calls_upstream() {
-    for (provider, model, uri, body, expected_choice) in [
-        (
-            "kimi",
-            "kimi-k2.6",
-            "/v1/chat/completions",
-            json!({
-                "model":"kimi-k2.6",
-                "messages":[{"role":"user","content":"look up x"}],
-                "tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}],
-                "tool_choice":{"type":"function","function":{"name":"lookup"}},
-                "parallel_tool_calls":false
-            }),
-            json!({"type":"function","function":{"name":"lookup"}}),
-        ),
-        (
-            "grok",
-            "grok-4.5",
-            "/v1/responses",
-            json!({
-                "model":"grok-4.5",
-                "input":"look up x",
-                "tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}],
-                "tool_choice":"none",
-                "parallel_tool_calls":false
-            }),
-            json!("none"),
-        ),
-    ] {
-        let captured = Arc::new(Mutex::new(None));
-        let response = app_with_options(
-            translating_registry(provider, model, captured.clone()),
-            None,
-            true,
-        )
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri(uri)
-                .header("content-type", "application/json")
-                .body(body_string(&body.to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let translated = captured.lock().unwrap().clone().unwrap();
-        assert_eq!(translated["parallel_tool_calls"], false);
-        assert_eq!(translated["tool_choice"], expected_choice);
-    }
-}
-
-#[tokio::test]
-async fn routed_openai_streams_use_surface_specific_events() {
-    let chat = app_with_options(routed_registry(), None, true)
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/v1/chat/completions")
-                .header("content-type", "application/json")
-                .body(body_string(
-                    r#"{"model":"kimi-k2.6","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"hello"}]}"#,
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let chat = String::from_utf8(
-        axum::body::to_bytes(chat.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .to_vec(),
-    )
-    .unwrap();
-    assert!(chat.contains("chat.completion.chunk"));
-    assert!(chat.contains("\"total_tokens\":3"));
-    assert!(chat.ends_with("data: [DONE]\n\n"));
-
-    let responses = app_with_options(routed_registry(), None, true)
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/v1/responses")
-                .header("content-type", "application/json")
-                .body(body_string(
-                    r#"{"model":"grok-4.5","stream":true,"input":"hello"}"#,
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let responses = String::from_utf8(
-        axum::body::to_bytes(responses.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .to_vec(),
-    )
-    .unwrap();
-    assert!(responses.contains("event: response.created"));
-    assert!(responses.contains("event: response.completed"));
-    assert!(responses.contains("\"sequence_number\":0"));
-}
-
-#[tokio::test]
-async fn non_codex_validation_uses_openai_errors_before_generation() {
+async fn invalid_chat_request_does_not_allocate_a_session_or_select_a_backend() {
     let monitor = MonitorHandle::new(10);
-    let response = app_with_options(routed_registry(), Some(monitor.clone()), true)
+    let response = app_with_options(Arc::new(Registry::default()), Some(monitor.clone()), true)
         .oneshot(
             Request::builder()
                 .method(Method::POST)
                 .uri("/v1/chat/completions")
                 .header("content-type", "application/json")
-                .header("x-client-request-id", "invalid-routed-request")
+                .header("x-client-request-id", "invalid-chat-request")
                 .body(body_string(
-                    r#"{"model":"kimi-k2.6","messages":[{"role":"user","content":"hello"}],"temperature":0.5}"#,
+                    r#"{"model":"gpt-5.6-sol","messages":[{"role":"user","content":"hello"}],"max_tokens":100}"#,
                 ))
                 .unwrap(),
         )
@@ -2040,10 +1645,10 @@ async fn non_codex_validation_uses_openai_errors_before_generation() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(value["error"]["param"], "temperature");
+    assert_eq!(value["error"]["param"], "max_tokens");
     assert_eq!(value["error"]["code"], "unsupported_parameter");
     assert!(
-        claude_code_proxy::session::existing_session_now(Some("invalid-routed-request")).is_none()
+        claude_code_proxy::session::existing_session_now(Some("invalid-chat-request")).is_none()
     );
     let snapshot = monitor.snapshot();
     assert_eq!(snapshot.recent[0].session_seq, None);
@@ -2051,35 +1656,148 @@ async fn non_codex_validation_uses_openai_errors_before_generation() {
 }
 
 #[tokio::test]
-async fn chat_completions_validation_returns_openai_parameter_errors() {
-    let app = app_with_options(Arc::new(Registry::with_default_alias()), None, true);
-    let response = app
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/v1/chat/completions")
-                .header("content-type", "application/json")
-                .body(body_string(
-                    r#"{"model":"gpt-5.6-sol","messages":[{"role":"user","content":"hello"}],"max_tokens":100}"#,
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let body: Value = serde_json::from_slice(
-        &axum::body::to_bytes(response.into_body(), usize::MAX)
+async fn removed_models_are_rejected_on_all_text_surfaces() {
+    if isolated_codex::rerun_without_credentials("removed_models_are_rejected_on_all_text_surfaces")
+    {
+        return;
+    }
+    let router = app_with_options(Arc::new(Registry::default()), None, true);
+    for model in [
+        "kimi-for-coding",
+        "cursor:gpt-5.5",
+        "grok-4.7",
+        "opencode-go/kimi-k2.6",
+        "not-a-model",
+    ] {
+        for (path, params, openai) in [
+            (
+                "/v1/messages",
+                json!({"messages":[{"role":"user","content":"hi"}]}),
+                false,
+            ),
+            (
+                "/v1/messages/count_tokens",
+                json!({"messages":[{"role":"user","content":"hi"}]}),
+                false,
+            ),
+            ("/v1/responses", json!({"input":"hi"}), true),
+            (
+                "/v1/chat/completions",
+                json!({"messages":[{"role":"user","content":"hi"}]}),
+                true,
+            ),
+        ] {
+            let mut payload = params;
+            payload["model"] = json!(model);
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(path)
+                        .header("content-type", "application/json")
+                        .body(Body::from(payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "{path}: {model}"
+            );
+            let body = error_body(response).await;
+            assert_eq!(body["error"]["type"], "invalid_request_error");
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(&format!("Unknown model \"{model}\"."))
+            );
+            if openai {
+                assert_eq!(body["error"]["param"], "model");
+                assert!(body.get("type").is_none());
+            } else {
+                assert_eq!(body["type"], "error");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_text_surfaces_keep_the_openai_request_body_limit() {
+    let router = app_with_options(Arc::new(Registry::default()), None, true);
+    let body = bytes::Bytes::from(vec![b' '; 16 * 1024 * 1024 + 1]);
+    for path in ["/v1/responses", "/v1/chat/completions"] {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(path)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.clone()))
+                    .unwrap(),
+            )
             .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(body["error"]["param"], "max_tokens");
-    assert_eq!(body["error"]["code"], "unsupported_parameter");
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            error_body(response).await["error"]["code"],
+            "request_too_large"
+        );
+    }
+}
+
+#[tokio::test]
+async fn http_opt_in_flags_remain_independent() {
+    if isolated_codex::rerun_without_credentials("http_opt_in_flags_remain_independent") {
+        return;
+    }
+    for bits in 0..8 {
+        let features = AppFeatures {
+            responses_api: bits & 1 != 0,
+            images_api: bits & 2 != 0,
+            transcriptions_api: bits & 4 != 0,
+        };
+        let router = app_with_features(Arc::new(Registry::default()), None, features);
+        for (path, enabled) in [
+            ("/v1/responses", features.responses_api),
+            ("/v1/chat/completions", features.responses_api),
+            ("/v1/images/generations", features.images_api),
+            ("/v1/images/edits", features.images_api),
+            ("/v1/audio/transcriptions", features.transcriptions_api),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(path)
+                        .header("content-type", "application/json")
+                        .body(Body::from("{"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                if !enabled {
+                    StatusCode::NOT_FOUND
+                } else if path == "/v1/audio/transcriptions" {
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE
+                } else {
+                    StatusCode::BAD_REQUEST
+                },
+                "{path}, {features:?}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
 async fn unknown_routes_use_anthropic_not_found_error() {
-    let app = app(Arc::new(Registry::with_default_alias()));
+    let app = app(Arc::new(Registry::default()));
     let response = app
         .oneshot(
             Request::builder()
@@ -2102,10 +1820,7 @@ async fn unknown_routes_use_anthropic_not_found_error() {
 #[tokio::test]
 async fn monitor_records_successful_request_events() {
     let monitor = MonitorHandle::new(10);
-    let app = app_with_monitor(
-        Arc::new(Registry::with_default_alias()),
-        Some(monitor.clone()),
-    );
+    let app = app_with_monitor(Arc::new(Registry::default()), Some(monitor.clone()));
     let response = app
         .oneshot(
             Request::builder()
@@ -2156,10 +1871,7 @@ async fn monitor_records_successful_request_events() {
 #[tokio::test]
 async fn monitor_records_invalid_json_failure() {
     let monitor = MonitorHandle::new(10);
-    let app = app_with_monitor(
-        Arc::new(Registry::with_default_alias()),
-        Some(monitor.clone()),
-    );
+    let app = app_with_monitor(Arc::new(Registry::default()), Some(monitor.clone()));
     let response = app
         .oneshot(
             Request::builder()
@@ -2183,10 +1895,7 @@ async fn monitor_records_invalid_json_failure() {
 #[tokio::test]
 async fn monitor_records_unknown_model_failure() {
     let monitor = MonitorHandle::new(10);
-    let app = app_with_monitor(
-        Arc::new(Registry::with_default_alias()),
-        Some(monitor.clone()),
-    );
+    let app = app_with_monitor(Arc::new(Registry::default()), Some(monitor.clone()));
     let response = app
         .oneshot(
             Request::builder()
@@ -2231,8 +1940,8 @@ async fn get_models(app: axum::Router, uri: &str) -> (StatusCode, Value) {
 }
 
 #[tokio::test]
-async fn models_endpoint_lists_supported_models() {
-    let app = app(Arc::new(Registry::with_default_alias()));
+async fn models_endpoint_lists_only_codex_models() {
+    let app = app(Arc::new(Registry::default()));
     let (status, value) = get_models(app, "/v1/models").await;
 
     assert_eq!(status, StatusCode::OK);
@@ -2248,10 +1957,22 @@ async fn models_endpoint_lists_supported_models() {
     assert!(ids.contains(&"gpt-6-astra-ultrafast"));
     assert!(ids.contains(&"gpt-6.1-sol-ultrafast"));
     assert!(!ids.contains(&"gpt-6-sol-ultrafast"));
-    assert!(ids.contains(&"grok-4.6"));
+    for retired in [
+        "kimi-for-coding",
+        "cursor",
+        "grok-4.6",
+        "opencode-go/kimi-k2.6",
+    ] {
+        assert!(!ids.contains(&retired), "{retired} remains discoverable");
+    }
     for entry in data {
         assert_eq!(entry["type"], "model");
-        assert!(entry["display_name"].as_str().is_some());
+        assert!(
+            entry["display_name"]
+                .as_str()
+                .unwrap()
+                .ends_with(" (codex)")
+        );
     }
     assert_eq!(value["has_more"], json!(false));
     assert_eq!(value["first_id"], data[0]["id"]);
@@ -2263,7 +1984,7 @@ async fn models_endpoint_includes_claude_prefixed_aliases_for_discovery() {
     // Claude Code's gateway model discovery ignores ids that don't start with
     // "claude" or "anthropic", so the alias entries are what make
     // CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1 useful at all.
-    let app = app(Arc::new(Registry::with_default_alias()));
+    let app = app(Arc::new(Registry::default()));
     let (status, value) = get_models(app, "/v1/models?limit=1000").await;
 
     assert_eq!(status, StatusCode::OK);
@@ -2279,7 +2000,7 @@ async fn models_endpoint_includes_claude_prefixed_aliases_for_discovery() {
 
 #[tokio::test]
 async fn models_endpoint_respects_limit() {
-    let app = app(Arc::new(Registry::with_default_alias()));
+    let app = app(Arc::new(Registry::default()));
     let (status, value) = get_models(app, "/v1/models?limit=2").await;
 
     assert_eq!(status, StatusCode::OK);
@@ -2291,7 +2012,7 @@ async fn models_endpoint_respects_limit() {
 
 #[tokio::test]
 async fn models_endpoint_tolerates_unknown_query_params() {
-    let app = app(Arc::new(Registry::with_default_alias()));
+    let app = app(Arc::new(Registry::default()));
     let (status, _) = get_models(app, "/v1/models?limit=1000&after_id=x").await;
     assert_eq!(status, StatusCode::OK);
 }
@@ -2301,21 +2022,11 @@ async fn models_endpoint_tolerates_unknown_query_params() {
 type SpeedRequests = Arc<Mutex<Vec<(bool, MessagesRequest)>>>;
 
 struct SpeedCaptureProvider {
-    name: &'static str,
     requests: SpeedRequests,
 }
 
 #[async_trait]
-impl Provider for SpeedCaptureProvider {
-    fn name(&self) -> &'static str {
-        self.name
-    }
-    fn supported_models(&self) -> Vec<String> {
-        vec!["gpt-5.5".into(), "gpt-6-luna".into()]
-    }
-    fn cli(&self) -> &'static dyn CliHandlers {
-        &FAKE_CLI
-    }
+impl MessagesHandler for SpeedCaptureProvider {
     async fn handle_messages(
         &self,
         body: MessagesRequest,
@@ -2334,15 +2045,11 @@ impl Provider for SpeedCaptureProvider {
     }
 }
 
-fn speed_app(name: &'static str, monitor: MonitorHandle) -> (axum::Router, SpeedRequests) {
+fn speed_app(monitor: MonitorHandle) -> (axum::Router, SpeedRequests) {
     let requests = Arc::new(Mutex::new(Vec::new()));
-    let registry = Registry::from_providers(
-        AliasProvider::Codex,
-        vec![Arc::new(SpeedCaptureProvider {
-            name,
-            requests: requests.clone(),
-        }) as Arc<dyn Provider>],
-    );
+    let registry = Registry::with_messages_handler_for_tests(Arc::new(SpeedCaptureProvider {
+        requests: requests.clone(),
+    }));
     (
         app_with_monitor(Arc::new(registry), Some(monitor)),
         requests,
@@ -2373,7 +2080,7 @@ async fn proxy_speed_local_json_and_sse_have_no_provider_usage() {
     for stream in [false, true] {
         let session = uuid::Uuid::new_v4().to_string();
         let monitor = MonitorHandle::new(10);
-        let (app, requests) = speed_app("codex", monitor.clone());
+        let (app, requests) = speed_app(monitor.clone());
         let response = app
             .oneshot(speed_request(
                 &speed_body(&session, "fast", stream),
@@ -2459,17 +2166,14 @@ async fn proxy_speed_rejects_bad_identity_model_and_auxiliary_without_mutation()
         "mismatch",
         "agent",
         "parent",
-        "noncodex",
+        "removed_model",
         "unknown",
         "missing_model",
         "classifier",
         "bad_mode",
     ] {
         let session = uuid::Uuid::new_v4().to_string();
-        let (app, requests) = speed_app(
-            if case == "noncodex" { "kimi" } else { "codex" },
-            MonitorHandle::new(10),
-        );
+        let (app, requests) = speed_app(MonitorHandle::new(10));
         let mut body = speed_body(
             &session,
             if case == "bad_mode" { "turbo" } else { "fast" },
@@ -2483,6 +2187,7 @@ async fn proxy_speed_rejects_bad_identity_model_and_auxiliary_without_mutation()
             "mismatch" => headers = vec![("x-claude-code-session-id", "different")],
             "agent" => headers.push(("x-claude-code-agent-id", "agent-1")),
             "parent" => headers.push(("x-claude-code-parent-agent-id", "agent-1")),
+            "removed_model" => body["model"] = json!("kimi-for-coding"),
             "unknown" => body["model"] = json!("unknown-model"),
             "missing_model" => {
                 body.as_object_mut().unwrap().remove("model");
@@ -2511,7 +2216,7 @@ async fn proxy_speed_snapshot_inherits_for_agents_but_history_and_counting_never
     use claude_code_proxy::proxy_speed::ProxySpeedMode;
     let session = uuid::Uuid::new_v4().to_string();
     let other = uuid::Uuid::new_v4().to_string();
-    let (app, requests) = speed_app("codex", MonitorHandle::new(10));
+    let (app, requests) = speed_app(MonitorHandle::new(10));
     let headers = [("x-claude-code-session-id", session.as_str())];
     let response = app
         .clone()
@@ -2599,7 +2304,7 @@ async fn proxy_speed_snapshot_inherits_for_agents_but_history_and_counting_never
 async fn proxy_speed_local_stream_drop_finishes_monitor_without_upstream() {
     let session = uuid::Uuid::new_v4().to_string();
     let monitor = MonitorHandle::new(10);
-    let (app, requests) = speed_app("codex", monitor.clone());
+    let (app, requests) = speed_app(monitor.clone());
     let response = app
         .oneshot(speed_request(
             &speed_body(&session, "off", true),
@@ -2623,7 +2328,7 @@ async fn proxy_speed_canonical_identity_inherits_with_legacy_raw_context() {
     let session = uuid::Uuid::new_v4().to_string();
     let padded = format!(" \t{session}\t ");
     let headers = [("x-claude-code-session-id", padded.as_str())];
-    let (app, requests) = speed_app("codex", MonitorHandle::new(10));
+    let (app, requests) = speed_app(MonitorHandle::new(10));
     let response = app
         .clone()
         .oneshot(speed_request(
@@ -2650,9 +2355,9 @@ async fn proxy_speed_canonical_identity_inherits_with_legacy_raw_context() {
 }
 
 #[tokio::test]
-async fn proxy_speed_history_is_cleaned_for_other_providers_without_rewriting_tool_data() {
+async fn proxy_speed_history_is_cleaned_without_rewriting_tool_data() {
     let session = uuid::Uuid::new_v4().to_string();
-    let (app, requests) = speed_app("kimi", MonitorHandle::new(10));
+    let (app, requests) = speed_app(MonitorHandle::new(10));
     let mut body = speed_body(&session, "off", false);
     let quoted = body["messages"][0]["content"].clone();
     body["messages"].as_array_mut().unwrap().extend([
@@ -2734,10 +2439,101 @@ async fn brave_send(
 }
 
 #[tokio::test]
+async fn unsupported_model_cannot_change_brave_session_state() {
+    use claude_code_proxy::session::existing_session_now;
+
+    if isolated_codex::rerun_without_credentials(
+        "unsupported_model_cannot_change_brave_session_state",
+    ) {
+        return;
+    }
+
+    let session = uuid::Uuid::new_v4().to_string();
+    let (app, captured) = speed_app(MonitorHandle::new(10));
+    let reason = "local test setup";
+    let (status, ack) = brave_send(
+        &app,
+        &brave_body(&session, reason),
+        &session,
+        "/v1/messages",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        ack["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("/brave is enabled for this session.")
+    );
+    let before = existing_session_now(Some(&session)).expect("supported local setup records state");
+    assert!(captured.lock().unwrap().is_empty());
+
+    let off = brave_body(&session, "off");
+    let mut unsupported = off.clone();
+    unsupported["model"] = json!("grok-4.7");
+    let (status, body) = brave_send(&app, &unsupported, &session, "/v1/messages", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["type"], "error");
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("Unknown model \"grok-4.7\".")
+    );
+    let after = existing_session_now(Some(&session)).expect("session survives rejection");
+    assert_eq!(after.seq, before.seq);
+    assert_eq!(after.last_seen, before.last_seen);
+    assert_eq!(after.proxy_speed, before.proxy_speed);
+    assert!(captured.lock().unwrap().is_empty());
+
+    let main = json!({"model":"gpt-5.5","max_tokens":32,"messages":[{"role":"user","content":"Main follow-up"}]});
+    assert_eq!(
+        brave_send(&app, &main, &session, "/v1/messages", None)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    {
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].1.messages[0].content[0]["text"]
+                .as_str()
+                .unwrap()
+                .ends_with(reason)
+        );
+    }
+
+    // A surviving notice alone does not prove that the /brave flag stayed on.
+    let review = brave_review("If the action should be allowed:\n<block>no</block>", &[]);
+    let (status, reply) = brave_send(&app, &review, &session, "/v1/messages", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        reply["content"],
+        json!([{"type":"text","text":"<block>no</block>"}])
+    );
+    assert_eq!(captured.lock().unwrap().len(), 1);
+
+    let (status, ack) = brave_send(&app, &off, &session, "/v1/messages", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        ack["content"][0]["text"],
+        "/brave is disabled for this session."
+    );
+    assert_eq!(
+        existing_session_now(Some(&session)).unwrap().seq,
+        before.seq + 3
+    );
+    assert_eq!(captured.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn brave_review_is_local_only_for_enabled_identified_sessions_and_known_formats() {
     let session = uuid::Uuid::new_v4().to_string();
     let other = uuid::Uuid::new_v4().to_string();
-    let (app, captured) = speed_app("codex", MonitorHandle::new(10));
+    let (app, captured) = speed_app(MonitorHandle::new(10));
     let yes_no = "If the action should be allowed:\n<block>no</block>";
     let severity = "Output <severity>N</severity> where N is an integer 0-100.";
     let review = brave_review(yes_no, &[]);
@@ -2856,7 +2652,7 @@ async fn brave_review_is_local_only_for_enabled_identified_sessions_and_known_fo
 async fn brave_notice_is_claimed_once_by_the_main_conversation_and_keeps_tool_results_first() {
     let session = uuid::Uuid::new_v4().to_string();
     let other = uuid::Uuid::new_v4().to_string();
-    let (app, captured) = speed_app("codex", MonitorHandle::new(10));
+    let (app, captured) = speed_app(MonitorHandle::new(10));
     let reason = "Проверка: \"точный\" текст <literal>\\ и\nбуквально ${CLAUDE_SESSION_ID}";
     let old = brave_body(&session, "old reason");
     let mut enabled = brave_body(&session, reason);
@@ -2943,10 +2739,60 @@ async fn brave_notice_is_claimed_once_by_the_main_conversation_and_keeps_tool_re
     assert_eq!(captured[6].1.messages[2].content, json!([result, input]));
 }
 
+#[tokio::test]
+async fn background_turn_does_not_consume_pending_brave_notice() {
+    if isolated_codex::rerun_without_credentials(
+        "background_turn_does_not_consume_pending_brave_notice",
+    ) {
+        return;
+    }
+    let session = uuid::Uuid::new_v4().to_string();
+    let (app, captured) = speed_app(MonitorHandle::new(10));
+    let reason = "notice owned by the main conversation";
+    assert_eq!(
+        brave_send(
+            &app,
+            &brave_body(&session, reason),
+            &session,
+            "/v1/messages",
+            None
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let fork = json!({"model":"gpt-5.5","max_tokens":32,"messages":[{"role":"user","content":[
+        {"type":"text","text":"<system-reminder>\nThis is a one-off response - there will be no follow-up turns\n</system-reminder>"},
+        {"type":"text","text":"A side question"}
+    ]}]});
+    let main = json!({"model":"gpt-5.5","max_tokens":32,"messages":[{"role":"user","content":"Main follow-up"}]});
+    for request in [&fork, &main, &main] {
+        assert_eq!(
+            brave_send(&app, request, &session, "/v1/messages", None)
+                .await
+                .0,
+            StatusCode::OK
+        );
+    }
+    let requests = captured.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(
+        requests[0].1.messages[0].content,
+        fork["messages"][0]["content"]
+    );
+    assert!(
+        requests[1].1.messages[0].content[0]["text"]
+            .as_str()
+            .unwrap()
+            .ends_with(reason)
+    );
+    assert_eq!(requests[2].1.messages[0].content, "Main follow-up");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn brave_concurrent_main_requests_share_one_notice() {
     let session = uuid::Uuid::new_v4().to_string();
-    let (app, captured) = speed_app("codex", MonitorHandle::new(10));
+    let (app, captured) = speed_app(MonitorHandle::new(10));
     let reason = "once across concurrent sends";
     assert_eq!(
         brave_send(
@@ -3002,7 +2848,7 @@ async fn brave_concurrent_main_requests_share_one_notice() {
 #[tokio::test]
 async fn brave_compacted_skill_history_drops_the_expansion_but_preserves_other_skills() {
     let session = uuid::Uuid::new_v4().to_string();
-    let (app, captured) = speed_app("codex", MonitorHandle::new(10));
+    let (app, captured) = speed_app(MonitorHandle::new(10));
     let reason = "the reason from a restored skill";
     let command = brave_body(&session, reason);
     let expansion = command["messages"][0]["content"][1]["text"]
@@ -3035,7 +2881,7 @@ async fn brave_compacted_skill_history_drops_the_expansion_but_preserves_other_s
 #[tokio::test]
 async fn brave_oversized_reason_keeps_the_previous_notice() {
     let session = uuid::Uuid::new_v4().to_string();
-    let (app, captured) = speed_app("codex", MonitorHandle::new(10));
+    let (app, captured) = speed_app(MonitorHandle::new(10));
     let original = "original reason";
     assert_eq!(
         brave_send(
@@ -3085,7 +2931,7 @@ async fn brave_oversized_reason_keeps_the_previous_notice() {
 #[tokio::test]
 async fn brave_streaming_acknowledgment_has_the_expected_warning_and_stops() {
     let session = uuid::Uuid::new_v4().to_string();
-    let (app, captured) = speed_app("codex", MonitorHandle::new(10));
+    let (app, captured) = speed_app(MonitorHandle::new(10));
     let mut body = brave_body(&session, "enable for this session");
     body["stream"] = json!(true);
     let reply = app

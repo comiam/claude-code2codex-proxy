@@ -7,8 +7,8 @@ skills, hooks, subagents, and editor integrations.
 is an independent fork of [raine/claude-code-proxy](https://github.com/raine/claude-code-proxy).
 The executable remains `claude-code-proxy`.
 
-Compatibility is supported only for Codex. Kimi, Grok, OpenCode Go, and Cursor
-Agent remain available without compatibility guarantees; use them at your own risk.
+Codex is the only upstream. If you are updating from a multi-provider build,
+see [Migrate to Codex-only](docs/src/content/docs/providers/choosing-a-provider.md).
 
 <img src="meta/claude-code-screenshot-2026-07.webp" alt="Claude Code running through claude-code-proxy" />
 
@@ -140,7 +140,7 @@ Keep these rules in mind:
   is no silent downgrade if the API rejects your choice. Use
   `/proxy-speed off` and retry, or choose another supported mode.
 - **Only this session changes.** Its subagents inherit the choice; other
-  conversations and other providers are unaffected. Run the command in the
+  conversations are unaffected. Run the command in the
   main conversation. A reply already in progress keeps its previous setting.
 - **The setting is temporary.** Select it again after 30 minutes idle or a
   proxy restart or capacity eviction, and when resuming a conversation if needed. `off` suppresses
@@ -407,21 +407,13 @@ the bundled `/proxy-speed` file against your installed copy when updating it.
 
 See [Troubleshooting](docs/src/content/docs/using/troubleshooting.md) for more.
 
-## Other providers and optional APIs
+## Optional Codex APIs
 
-| Provider | Account | Guide |
-| --- | --- | --- |
-| Codex | ChatGPT Plus or Pro with Codex access | [Codex](docs/src/content/docs/providers/codex.md) |
-| Kimi | kimi.com with Kimi Code access | [Kimi](docs/src/content/docs/providers/kimi.md) |
-| Grok | grok.com | [Grok](docs/src/content/docs/providers/grok.md) |
-| OpenCode Go | OpenCode Go subscription | [OpenCode Go](docs/src/content/docs/providers/opencode-go.md) |
-| Cursor Agent | Cursor account | [Cursor Agent](docs/src/content/docs/providers/cursor-agent.md) |
-
-Optional OpenAI-compatible Responses and Chat Completions routes can be enabled
-with `CCP_CODEX_RESPONSES_API=1` when starting the proxy. Image generation and
-editing use `CCP_CODEX_IMAGES_API=1` and the same ChatGPT login; they consume
-that account's image quota. See the [HTTP API guide](docs/src/content/docs/reference/http-api.md)
-for usage and limits.
+Enable OpenAI-compatible Responses and Chat Completions with
+`CCP_CODEX_RESPONSES_API=1`. For image generation and edits, use
+`CCP_CODEX_IMAGES_API=1`; for audio transcriptions, use
+`CCP_CODEX_TRANSCRIPTIONS_API=1`. All use the proxy's ChatGPT sign-in. See the
+[HTTP API guide](docs/src/content/docs/reference/http-api.md) for request formats and limits.
 
 > [!WARNING]
 > The proxy accepts requests without client authentication and binds to
@@ -436,6 +428,7 @@ Use the documentation in **this checkout** for fork-specific behavior:
 
 - [Windows / PowerShell setup](docs/windows.md)
 - [Configure Claude Code](docs/src/content/docs/using/configure-claude-code.md)
+- [Codex](docs/src/content/docs/providers/codex.md)
 - [Models and routing](docs/src/content/docs/using/models-and-routing.md)
 - [Monitor TUI](docs/src/content/docs/using/monitor-tui.md)
 - [Command reference](docs/src/content/docs/reference/command-reference.md)

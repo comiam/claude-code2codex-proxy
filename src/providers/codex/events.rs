@@ -1,4 +1,9 @@
+use std::collections::BTreeMap;
+
 use serde_json::Value;
+
+const MAX_STAGED_EVENTS: usize = 1024;
+const MAX_STAGED_BYTES: usize = 8 * 1024 * 1024;
 
 /// Retry-safe structural staging is outside the 64-item delivery channels.
 /// Bound both tiny-event count and payload bytes (one existing HTTP frame's
@@ -7,7 +12,9 @@ use serde_json::Value;
 pub(crate) struct PendingStructuralEvents {
     events: Vec<Value>,
     bytes: usize,
+    attempt_quota: Option<(Value, usize)>,
     early_reasoning: bool,
+    stage_attempt_metadata: bool,
 }
 
 impl PendingStructuralEvents {
@@ -16,17 +23,38 @@ impl PendingStructuralEvents {
         self
     }
 
+    pub(crate) fn defer_attempt_metadata(mut self) -> Self {
+        self.stage_attempt_metadata = true;
+        self
+    }
+
     pub fn push(&mut self, event: Value) -> Result<(), ()> {
-        if self.events.len() >= 1024 {
+        if self.events.len() + usize::from(self.attempt_quota.is_some()) >= MAX_STAGED_EVENTS {
             return Err(());
         }
-        let remaining = (8 * 1024 * 1024usize).saturating_sub(self.bytes);
+        let quota_bytes = self.attempt_quota.as_ref().map_or(0, |(_, bytes)| *bytes);
+        let remaining = MAX_STAGED_BYTES - self.bytes - quota_bytes;
         let bytes = super::translate::request::bounded_json_size(&event, remaining)
             .ok()
             .flatten()
             .ok_or(())?;
         self.bytes += bytes;
         self.events.push(event);
+        Ok(())
+    }
+
+    /// Hold one normalized HTTP Messages quota in the same budget as the prefix.
+    /// A replacement gets the old quota's space back; neither needs a raw copy.
+    pub(super) fn replace_attempt_quota(&mut self, quota: Value) -> Result<(), ()> {
+        if self.events.len() >= MAX_STAGED_EVENTS {
+            return Err(());
+        }
+        let bytes =
+            super::translate::request::bounded_json_size(&quota, MAX_STAGED_BYTES - self.bytes)
+                .ok()
+                .flatten()
+                .ok_or(())?;
+        self.attempt_quota = Some((quota, bytes));
         Ok(())
     }
 
@@ -51,21 +79,35 @@ impl PendingStructuralEvents {
             return Ok(ready);
         }
         // A control can pass immediately only while there is no staged prefix.
-        if kind == CodexStreamEventKind::Control && self.events.is_empty() {
+        // WebSocket retries discard this attempt's identity and quota with it;
+        // letting either escape could pair them with the replacement socket.
+        let tentative_metadata = self.stage_attempt_metadata
+            && (event["type"] == "codex.rate_limits"
+                || event.pointer("/response/id").is_some_and(Value::is_string));
+        if kind == CodexStreamEventKind::Control && self.events.is_empty() && !tentative_metadata {
             return Ok(vec![event]);
         }
         self.push(event)?;
         Ok(Vec::new())
     }
 
+    pub(super) fn just_staged_opening_control(&self) -> bool {
+        matches!(self.events.as_slice(), [event] if classify_stream_event(event) == CodexStreamEventKind::Control)
+    }
+
     pub fn clear(&mut self) {
         self.events.clear();
         self.bytes = 0;
+        self.attempt_quota = None;
     }
 
-    pub fn drain(&mut self) -> std::vec::Drain<'_, Value> {
+    pub fn drain(&mut self) -> impl Iterator<Item = Value> + '_ {
         self.bytes = 0;
-        self.events.drain(..)
+        self.attempt_quota
+            .take()
+            .into_iter()
+            .map(|(quota, _)| quota)
+            .chain(self.events.drain(..))
     }
 }
 
@@ -210,6 +252,198 @@ pub(crate) fn event_commits_output(event: &Value) -> bool {
             && event.pointer("/item/type").and_then(Value::as_str) == Some("function_call"))
 }
 
+/// Detect accepted output in buffered HTTP and WebSocket attempts. Track only
+/// bounded identities and text-part closure; do not retain reducer content or
+/// use this guard to decide when live output is published.
+#[derive(Default)]
+pub(super) struct BufferedOutputGuard {
+    items: BTreeMap<usize, Option<BufferedItemIdentity>>, // None is a closed index.
+    text_parts: BTreeMap<(usize, usize), bool>,           // Closed parts cannot gain new text.
+    closed_before: usize,
+}
+
+struct BufferedItemIdentity {
+    id: Option<String>,
+    kind: &'static str,
+}
+
+impl BufferedOutputGuard {
+    const MAX_TRACKED_ENTRIES: usize = 1024;
+    const MAX_IDENTITY_BYTES: usize = 4 * 1024;
+
+    fn index_for_id(&self, id: &str) -> Option<usize> {
+        self.items.iter().find_map(|(&index, entry)| {
+            (entry.as_ref().and_then(|item| item.id.as_deref()) == Some(id)).then_some(index)
+        })
+    }
+
+    fn close(&mut self, index: usize) {
+        self.text_parts.retain(|(output, _), _| *output != index);
+        if self.items.contains_key(&index)
+            || self.items.len() < Self::MAX_TRACKED_ENTRIES
+            || index == self.closed_before
+        {
+            self.items.insert(index, None);
+            while matches!(self.items.get(&self.closed_before), Some(None)) {
+                self.items.remove(&self.closed_before);
+                self.closed_before += 1;
+            }
+        }
+    }
+
+    pub(super) fn commits_output(&mut self, event: &Value) -> bool {
+        if event_commits_output(event) {
+            return true;
+        }
+        let Some(
+            kind @ ("response.output_item.added"
+            | "response.output_item.done"
+            | "response.content_part.added"
+            | "response.content_part.done"
+            | "response.output_text.done"
+            | "response.refusal.done"
+            | "response.reasoning_summary_text.done"
+            | "response.reasoning_summary_part.done"),
+        ) = event["type"].as_str()
+        else {
+            return false;
+        };
+        let explicit = event["output_index"].as_u64().map(|index| index as usize);
+        let id = event
+            .get("item_id")
+            .or_else(|| event.pointer("/item/id"))
+            .and_then(Value::as_str);
+        let known = id.and_then(|id| self.index_for_id(id));
+        let Some(index) = explicit.or(known) else {
+            return false;
+        };
+        let entry = self.items.get(&index);
+        let open = entry.and_then(Option::as_ref);
+        if index < self.closed_before
+            || matches!(entry, Some(None))
+            || known.is_some_and(|known| known != index)
+            || id
+                .zip(open.and_then(|item| item.id.as_deref()))
+                .is_some_and(|(id, registered)| id != registered)
+        {
+            return false;
+        }
+
+        let item = &event["item"];
+        let item_kind = item["type"].as_str();
+        let item_id = item["id"].as_str();
+        if kind == "response.output_item.added" {
+            if entry.is_some()
+                || self.items.len() >= Self::MAX_TRACKED_ENTRIES
+                || event.get("item").is_none()
+                || ["id", "call_id", "name", "type"].iter().any(|key| {
+                    item[key]
+                        .as_str()
+                        .is_some_and(|text| text.len() > Self::MAX_IDENTITY_BYTES)
+                })
+                || item_id.is_some_and(|id| self.index_for_id(id).is_some())
+            {
+                return false;
+            }
+            let item_kind = match item_kind {
+                Some("message") => "message",
+                Some("reasoning") => "reasoning",
+                Some("web_search_call") => "web_search_call",
+                _ => {
+                    self.close(index);
+                    return false;
+                }
+            };
+            self.items.insert(
+                index,
+                Some(BufferedItemIdentity {
+                    id: item_id.map(str::to_owned),
+                    kind: item_kind,
+                }),
+            );
+            return false;
+        }
+
+        let nonempty = |value: &Value| value.as_str().is_some_and(|text| !text.is_empty());
+        let part_has_text = |part: &Value| match part["type"].as_str() {
+            Some("output_text") => nonempty(&part["text"]),
+            Some("refusal") => nonempty(&part["refusal"]),
+            _ => false,
+        };
+        let content_index = event["content_index"].as_u64().unwrap_or_default() as usize;
+        let part_key = (index, content_index);
+        let part_closed = self.text_parts.get(&part_key) == Some(&true);
+        match kind {
+            "response.content_part.added" => {
+                if matches!(
+                    event["part"]["type"].as_str(),
+                    Some("output_text" | "refusal")
+                ) && self.text_parts.len() < Self::MAX_TRACKED_ENTRIES
+                {
+                    self.text_parts.entry(part_key).or_insert(false);
+                }
+                !part_closed && part_has_text(&event["part"])
+            }
+            "response.content_part.done" => {
+                if matches!(
+                    event["part"]["type"].as_str(),
+                    Some("output_text" | "refusal")
+                ) && let Some(closed) = self.text_parts.get_mut(&part_key)
+                {
+                    *closed = true;
+                }
+                !part_closed && part_has_text(&event["part"])
+            }
+            "response.output_text.done" => !part_closed && nonempty(&event["text"]),
+            "response.refusal.done" => !part_closed && nonempty(&event["refusal"]),
+            "response.reasoning_summary_text.done" | "response.reasoning_summary_part.done" => {
+                event
+                    .get("text")
+                    .or_else(|| event.pointer("/part/text"))
+                    .is_some_and(nonempty)
+            }
+            "response.output_item.done" => {
+                if event.get("item").is_none()
+                    || open.is_some_and(|open| {
+                        item_kind.is_some_and(|kind| kind != open.kind)
+                            || item_id
+                                .zip(open.id.as_deref())
+                                .is_some_and(|(id, registered)| id != registered)
+                    })
+                {
+                    return false;
+                }
+                let commits = match item_kind {
+                    Some("message") => item["content"].as_array().is_some_and(|parts| {
+                        parts.iter().enumerate().any(|(content_index, part)| {
+                            self.text_parts.get(&(index, content_index)) != Some(&true)
+                                && part_has_text(part)
+                        })
+                    }),
+                    Some("reasoning") => {
+                        item["summary"]
+                            .as_array()
+                            .is_some_and(|parts| parts.iter().any(|part| nonempty(&part["text"])))
+                            || item_id
+                                .filter(|id| !id.is_empty())
+                                .or_else(|| open.and_then(|open| open.id.as_deref()))
+                                .zip(item["encrypted_content"].as_str())
+                                .is_some_and(|(id, content)| {
+                                    super::translate::reasoning_signature::encodable_replay_parts(
+                                        id, content,
+                                    )
+                                })
+                    }
+                    _ => false,
+                };
+                self.close(index);
+                commits
+            }
+            _ => false,
+        }
+    }
+}
+
 pub(crate) fn event_is_terminal(payload: &Value) -> bool {
     matches!(
         classify_stream_event(payload),
@@ -226,8 +460,10 @@ pub(crate) fn event_is_success_terminal(payload: &Value) -> bool {
 pub(crate) fn terminal_outcome(payload: &Value) -> Option<&'static str> {
     match classify_stream_event(payload) {
         CodexStreamEventKind::TerminalSuccess => Some("completed"),
-        CodexStreamEventKind::TerminalFailure => {
-            Some(if response_is_incomplete_terminal(payload) {
+        CodexStreamEventKind::TerminalFailure => Some(
+            if response_is_incomplete_terminal(payload)
+                && usage_limit_event_error(payload).is_none()
+            {
                 "incomplete"
             } else if payload.pointer("/response/status").and_then(Value::as_str)
                 == Some("cancelled")
@@ -235,8 +471,8 @@ pub(crate) fn terminal_outcome(payload: &Value) -> Option<&'static str> {
                 "cancelled"
             } else {
                 "failed"
-            })
-        }
+            },
+        ),
         _ => None,
     }
 }
@@ -265,17 +501,6 @@ pub(crate) fn response_is_incomplete_terminal(payload: &Value) -> bool {
     ) && (event_type == Some("response.incomplete")
         || payload.pointer("/response/status").and_then(Value::as_str) == Some("incomplete")
         || incomplete_details.is_some_and(|details| !details.is_null()))
-}
-
-pub(crate) fn is_standard_max_output_tokens_incomplete(payload: &Value) -> bool {
-    let status = payload.pointer("/response/status");
-    payload.get("type").and_then(Value::as_str) == Some("response.incomplete")
-        && (status.is_none() || status.and_then(Value::as_str) == Some("incomplete"))
-        && payload
-            .pointer("/response/incomplete_details/reason")
-            .and_then(Value::as_str)
-            == Some("max_output_tokens")
-        && event_error(payload).is_none()
 }
 
 fn recognized_failure_kind(reason: &str) -> Option<CodexFailureKind> {
@@ -315,7 +540,9 @@ pub(crate) fn classify_event_failure(payload: &Value) -> Option<CodexEventFailur
     if event_type == "codex.rate_limits" {
         return None;
     }
-    if response_is_incomplete_terminal(payload) {
+    let quota_error = usage_limit_event_error(payload);
+    let usage_limit = quota_error.is_some();
+    if !usage_limit && response_is_incomplete_terminal(payload) {
         let reason = payload
             .pointer("/response/incomplete_details/reason")
             .and_then(Value::as_str)
@@ -335,7 +562,7 @@ pub(crate) fn classify_event_failure(payload: &Value) -> Option<CodexEventFailur
             request_id: scalar_string(payload.get("request_id")),
         });
     }
-    let error = event_error(payload);
+    let error = quota_error.or_else(|| event_error(payload));
     if !(matches!(event_type, "response.failed" | "response.error" | "error")
         || matches!(event_type, "response.completed" | "response.done")
             && response_status.is_some_and(|status| status != "completed"))
@@ -384,12 +611,13 @@ pub(crate) fn classify_event_failure(payload: &Value) -> Option<CodexEventFailur
     .flatten()
     .filter_map(Value::as_str)
     .find(|message| !message.trim().is_empty());
-    let message = match (classification_code, raw_message) {
-        (_, Some(message)) => sanitize_error_message(message),
-        (Some("cyber_policy"), None) => {
+    let message = match (quota_error, classification_code, raw_message) {
+        (Some(error), _, _) => usage_limit_message(error),
+        (_, _, Some(message)) => sanitize_error_message(message),
+        (_, Some("cyber_policy"), None) => {
             "This request has been flagged for possible cybersecurity risk.".to_string()
         }
-        (Some("invalid_prompt" | "bio_policy"), None) => "Invalid request.".to_string(),
+        (_, Some("invalid_prompt" | "bio_policy"), None) => "Invalid request.".to_string(),
         _ => "Upstream error".to_string(),
     };
     let lower = message.to_ascii_lowercase();
@@ -398,51 +626,54 @@ pub(crate) fn classify_event_failure(payload: &Value) -> Option<CodexEventFailur
         || (untyped
             && (lower.contains("context window") || lower.contains("context length exceeded")));
 
-    let kind = if context_window || recognized_kind == Some(CodexFailureKind::Permanent) {
-        CodexFailureKind::Permanent
-    } else if matches!(
-        classification_code,
-        Some("server_is_overloaded" | "slow_down")
-    ) {
-        CodexFailureKind::Overloaded
-    } else if classification_code.is_some()
-        && recognized_kind.is_none()
-        && (explicit_status.is_none()
-            || explicit_status.is_some_and(|status| matches!(status, 500 | 502 | 503 | 504)))
-    {
-        // An unfamiliar cause stays unknown. A real numeric 5xx remains a
-        // separate retry signal; a projected/default 500 does not supply one.
-        CodexFailureKind::Unknown
-    } else if explicit_status == Some(429)
-        || recognized_kind == Some(CodexFailureKind::RateLimit)
-        || (untyped && lower.contains("rate limit"))
-    {
-        CodexFailureKind::RateLimit
-    } else if explicit_status == Some(529)
-        || recognized_kind == Some(CodexFailureKind::Overloaded)
-        || error_type.and_then(recognized_failure_kind) == Some(CodexFailureKind::Overloaded)
-        || (untyped && lower.contains("overloaded"))
-    {
-        CodexFailureKind::Overloaded
-    } else if (untyped
-        && error.is_none()
-        && matches!(event_type, "response.completed" | "response.done")
-        && matches!(
-            response_status,
-            Some("cancelled" | "in_progress" | "queued")
-        ))
-        || explicit_status.is_some_and(|status| matches!(status, 500 | 502 | 503 | 504))
-        || recognized_kind == Some(CodexFailureKind::Transient)
-        || error_type.and_then(recognized_failure_kind) == Some(CodexFailureKind::Transient)
-        || (untyped && retryable_message(&lower))
-    {
-        CodexFailureKind::Transient
-    } else if explicit_status.is_some_and(|status| (400..500).contains(&status)) {
-        CodexFailureKind::Permanent
-    } else {
-        CodexFailureKind::Unknown
-    };
-    let status = if context_window {
+    let kind =
+        if usage_limit || context_window || recognized_kind == Some(CodexFailureKind::Permanent) {
+            CodexFailureKind::Permanent
+        } else if matches!(
+            classification_code,
+            Some("server_is_overloaded" | "slow_down")
+        ) {
+            CodexFailureKind::Overloaded
+        } else if classification_code.is_some()
+            && recognized_kind.is_none()
+            && (explicit_status.is_none()
+                || explicit_status.is_some_and(|status| matches!(status, 500 | 502 | 503 | 504)))
+        {
+            // An unfamiliar cause stays unknown. A real numeric 5xx remains a
+            // separate retry signal; a projected/default 500 does not supply one.
+            CodexFailureKind::Unknown
+        } else if explicit_status == Some(429)
+            || recognized_kind == Some(CodexFailureKind::RateLimit)
+            || (untyped && lower.contains("rate limit"))
+        {
+            CodexFailureKind::RateLimit
+        } else if explicit_status == Some(529)
+            || recognized_kind == Some(CodexFailureKind::Overloaded)
+            || error_type.and_then(recognized_failure_kind) == Some(CodexFailureKind::Overloaded)
+            || (untyped && lower.contains("overloaded"))
+        {
+            CodexFailureKind::Overloaded
+        } else if (untyped
+            && error.is_none()
+            && matches!(event_type, "response.completed" | "response.done")
+            && matches!(
+                response_status,
+                Some("cancelled" | "in_progress" | "queued")
+            ))
+            || explicit_status.is_some_and(|status| matches!(status, 500 | 502 | 503 | 504))
+            || recognized_kind == Some(CodexFailureKind::Transient)
+            || error_type.and_then(recognized_failure_kind) == Some(CodexFailureKind::Transient)
+            || (untyped && retryable_message(&lower))
+        {
+            CodexFailureKind::Transient
+        } else if explicit_status.is_some_and(|status| (400..500).contains(&status)) {
+            CodexFailureKind::Permanent
+        } else {
+            CodexFailureKind::Unknown
+        };
+    let status = if usage_limit {
+        429
+    } else if context_window {
         413
     } else {
         explicit_status.unwrap_or(match classification_code {
@@ -459,17 +690,21 @@ pub(crate) fn classify_event_failure(payload: &Value) -> Option<CodexEventFailur
             },
         })
     };
-    let retry_after = error
-        .and_then(|value| value.get("retry_after"))
-        .and_then(scalar_string_value)
-        .or_else(|| {
-            error
-                .and_then(|value| value.get("retry_after_seconds"))
-                .and_then(scalar_string_value)
-        })
-        .or_else(|| scalar_string(payload.get("retry_after_seconds")))
-        .or_else(|| scalar_string(payload.pointer("/headers/retry-after")))
-        .or_else(|| scalar_string(payload.pointer("/headers/Retry-After")));
+    let retry_after = if usage_limit {
+        None
+    } else {
+        error
+            .and_then(|value| value.get("retry_after"))
+            .and_then(scalar_string_value)
+            .or_else(|| {
+                error
+                    .and_then(|value| value.get("retry_after_seconds"))
+                    .and_then(scalar_string_value)
+            })
+            .or_else(|| scalar_string(payload.get("retry_after_seconds")))
+            .or_else(|| scalar_string(payload.pointer("/headers/retry-after")))
+            .or_else(|| scalar_string(payload.pointer("/headers/Retry-After")))
+    };
 
     Some(CodexEventFailure {
         kind,
@@ -497,6 +732,14 @@ pub enum CodexLimitWindow {
 }
 
 impl CodexLimitWindow {
+    pub(super) fn from_minutes(minutes: &Value) -> Option<Self> {
+        match numeric_value(Some(minutes))? {
+            300 => Some(Self::FiveHour),
+            10_080 => Some(Self::SevenDay),
+            _ => None,
+        }
+    }
+
     pub(crate) fn claim(self) -> &'static str {
         match self {
             CodexLimitWindow::FiveHour => "five_hour",
@@ -515,18 +758,61 @@ pub struct CodexUsageLimit {
     pub window: Option<CodexLimitWindow>,
 }
 
+/// Build evidence for a later premature WebSocket close. A snapshot is not a
+/// terminal event: successful responses may still spend credits after it.
+pub(super) fn quota_close_snapshot(payload: &Value, now: u64) -> Option<CodexUsageLimit> {
+    if payload.get("type")?.as_str()? != "codex.rate_limits" {
+        return None;
+    }
+    let limits = payload.get("rate_limits")?;
+    let credits = payload.get("credits")?;
+    if limits.get("allowed")?.as_bool()?
+        || !limits.get("limit_reached")?.as_bool()?
+        || credits.get("has_credits")?.as_bool()?
+        || credits.get("unlimited")?.as_bool()?
+    {
+        return None;
+    }
+    let zero_balance = match credits.get("balance") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(balance)) => balance.parse::<f64>() == Ok(0.0),
+        Some(balance) => balance.as_f64() == Some(0.0),
+    };
+    if !zero_balance {
+        return None;
+    }
+
+    let mut exhausted = ["primary", "secondary"]
+        .into_iter()
+        .filter_map(|name| limits.get(name))
+        .filter(|window| {
+            window
+                .get("used_percent")
+                .and_then(Value::as_f64)
+                .is_some_and(|used| used >= 100.0)
+        });
+    let window = exhausted.next()?;
+    if exhausted.next().is_some() {
+        return None;
+    }
+    let kind = CodexLimitWindow::from_minutes(window.get("window_minutes")?)?;
+    let resets_at = match window.get("reset_at") {
+        Some(value) => numeric_value(Some(value))?,
+        None => now.checked_add(numeric_value(window.get("reset_after_seconds"))?)?,
+    };
+    (resets_at > now).then(|| CodexUsageLimit {
+        message: "The usage limit has been reached".to_owned(),
+        resets_at: Some(resets_at),
+        window: Some(kind),
+    })
+}
+
 /// Recognise the `usage_limit_reached` error Codex emits when a subscription
 /// window is spent. Upstream puts the clock both in the error body
 /// (`resets_at`, `resets_in_seconds`) and in `X-Codex-*` headers mirrored into
 /// the event payload.
 pub(crate) fn usage_limit_from_event(payload: &Value) -> Option<CodexUsageLimit> {
-    if !matches!(
-        payload.get("type").and_then(Value::as_str),
-        Some("response.failed" | "response.error" | "error")
-    ) {
-        return None;
-    }
-    usage_limit_from_payload(payload)
+    usage_limit_from_event_with_headers(payload, &[])
 }
 
 /// Read a quota exhaustion event while consulting the current HTTP response
@@ -535,56 +821,60 @@ pub(crate) fn usage_limit_from_event_with_headers(
     payload: &Value,
     headers: &[(String, String)],
 ) -> Option<CodexUsageLimit> {
-    if !matches!(
-        payload.get("type").and_then(Value::as_str),
-        Some("response.failed" | "response.error" | "error")
-    ) {
-        return None;
-    }
-    usage_limit_from_payload_with_headers(payload, headers)
+    let error = usage_limit_event_error(payload)?;
+    Some(usage_limit_details(payload, error, headers))
 }
 
-/// Read quota exhaustion from either a JSON error response or an SSE event
-/// body. HTTP response headers are included because Codex does not always
-/// mirror its quota clocks into the error payload.
+/// Read a JSON error envelope or a typed SSE failure, not arbitrary event
+/// content. Both paths use the same explicit quota evidence as live ingress.
 pub(crate) fn usage_limit_from_response(
     body: &[u8],
     headers: &[(String, String)],
 ) -> Option<CodexUsageLimit> {
-    let direct = serde_json::from_slice::<Value>(body).ok().into_iter();
-    let events = crate::anthropic::sse::parse_sse_events(body)
-        .into_iter()
-        .filter_map(|event| serde_json::from_str::<Value>(&event.data).ok());
-    direct.chain(events).find_map(|payload| {
-        // Parse JSON before checking the event shape so escaped strings and all
-        // other valid JSON forms retain serde_json's normal semantics. Header
-        // lookup is only needed for an actual quota event.
-        is_usage_limit_payload(&payload)
-            .then(|| usage_limit_from_payload_with_headers(&payload, headers))
-            .flatten()
-    })
-}
-
-fn is_usage_limit_payload(payload: &Value) -> bool {
-    event_error(payload)
-        .and_then(|error| error.get("type"))
-        .and_then(Value::as_str)
-        == Some("usage_limit_reached")
-}
-
-fn usage_limit_from_payload(payload: &Value) -> Option<CodexUsageLimit> {
-    usage_limit_from_payload_with_headers(payload, &[])
-}
-
-fn usage_limit_from_payload_with_headers(
-    payload: &Value,
-    response_headers: &[(String, String)],
-) -> Option<CodexUsageLimit> {
-    let error = event_error(payload)?;
-    if error.get("type").and_then(Value::as_str) != Some("usage_limit_reached") {
-        return None;
+    if let Ok(payload) = serde_json::from_slice::<Value>(body) {
+        return usage_limit_from_event_with_headers(&payload, headers);
     }
+    crate::anthropic::sse::parse_sse_events(body)
+        .into_iter()
+        .filter_map(|event| serde_json::from_str::<Value>(&event.data).ok())
+        .find_map(|payload| usage_limit_from_event_with_headers(&payload, headers))
+}
 
+fn explicit_usage_limit_error(error: &Value) -> Option<&Value> {
+    ["type", "code"]
+        .into_iter()
+        .any(|field| error.get(field).and_then(Value::as_str) == Some("usage_limit_reached"))
+        .then_some(error)
+}
+
+fn usage_limit_event_error(payload: &Value) -> Option<&Value> {
+    // Some upstream error envelopes omit the event discriminator, including
+    // when framed as SSE. Only accept the explicit top-level error object.
+    if payload.get("type").is_none()
+        && payload
+            .get("status")
+            .and_then(Value::as_str)
+            .is_none_or(|status| status == "failed")
+    {
+        return explicit_usage_limit_error(payload.get("error")?);
+    }
+    match payload.get("type").and_then(Value::as_str) {
+        Some("response.failed" | "response.error" | "error") => {}
+        Some("response.incomplete") => {
+            return explicit_usage_limit_error(payload.pointer("/response/error")?);
+        }
+        Some("response.done" | "response.completed")
+            if payload.pointer("/response/status").and_then(Value::as_str) == Some("failed") => {}
+        _ => return None,
+    }
+    explicit_usage_limit_error(event_error(payload)?)
+}
+
+fn usage_limit_details(
+    payload: &Value,
+    error: &Value,
+    response_headers: &[(String, String)],
+) -> CodexUsageLimit {
     let resets_at = numeric_value(error.get("resets_at"));
     let resets_in_seconds = numeric_value(error.get("resets_in_seconds"));
     let limiting_prefix =
@@ -609,15 +899,21 @@ fn usage_limit_from_payload_with_headers(
         }
     });
 
-    Some(CodexUsageLimit {
-        message: error
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("Usage limit reached")
-            .to_string(),
+    CodexUsageLimit {
+        message: usage_limit_message(error),
         resets_at,
         window,
-    })
+    }
+}
+
+fn usage_limit_message(error: &Value) -> String {
+    sanitize_error_message(
+        error
+            .get("message")
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or("Usage limit reached"),
+    )
 }
 
 /// Codex sends the clock for both windows on every limit error, so the one that
@@ -630,7 +926,7 @@ fn limiting_window_prefix(
     resets_at: Option<u64>,
 ) -> Option<&'static str> {
     let by_countdown = resets_in_seconds.and_then(|actual| {
-        closest_window(
+        matching_window(
             actual,
             header_number(
                 payload,
@@ -645,62 +941,32 @@ fn limiting_window_prefix(
         )
     });
     let by_epoch = resets_at.and_then(|actual| {
-        closest_window(
+        matching_window(
             actual,
             header_number(payload, response_headers, "X-Codex-Primary-Reset-At"),
             header_number(payload, response_headers, "X-Codex-Secondary-Reset-At"),
         )
     });
-    by_countdown.or(by_epoch).or_else(|| {
-        match (
-            window_headers_present(payload, response_headers, "Primary"),
-            window_headers_present(payload, response_headers, "Secondary"),
-        ) {
-            (true, false) => Some("Primary"),
-            (false, true) => Some("Secondary"),
-            _ => None,
-        }
-    })
+    match (by_countdown, by_epoch) {
+        (Some(countdown), Some(epoch)) if countdown != epoch => None,
+        _ => by_countdown.or(by_epoch),
+    }
 }
 
-fn closest_window(
+fn matching_window(
     actual: u64,
     primary: Option<u64>,
     secondary: Option<u64>,
 ) -> Option<&'static str> {
-    match (primary, secondary) {
-        (Some(primary), Some(secondary)) => {
-            match (actual.abs_diff(primary), actual.abs_diff(secondary)) {
-                (primary_distance, secondary_distance) if primary_distance < secondary_distance => {
-                    Some("Primary")
-                }
-                (primary_distance, secondary_distance) if secondary_distance < primary_distance => {
-                    Some("Secondary")
-                }
-                _ => None,
-            }
-        }
-        (Some(_), None) => Some("Primary"),
-        (None, Some(_)) => Some("Secondary"),
-        (None, None) => None,
+    // The error and window clocks may be sampled across a second boundary.
+    // Require one matching clock, not merely the nearest reported window.
+    let matches_clock =
+        |reported: Option<u64>| reported.is_some_and(|clock| actual.abs_diff(clock) <= 1);
+    match (matches_clock(primary), matches_clock(secondary)) {
+        (true, false) => Some("Primary"),
+        (false, true) => Some("Secondary"),
+        _ => None,
     }
-}
-
-fn window_headers_present(
-    payload: &Value,
-    response_headers: &[(String, String)],
-    prefix: &str,
-) -> bool {
-    ["Reset-After-Seconds", "Reset-At", "Window-Minutes"]
-        .into_iter()
-        .any(|suffix| {
-            header_number(
-                payload,
-                response_headers,
-                &format!("X-Codex-{prefix}-{suffix}"),
-            )
-            .is_some()
-        })
 }
 
 fn header_number(
@@ -851,6 +1117,37 @@ mod tests {
         pending.clear();
         pending.push(serde_json::json!({"output_index":3})).unwrap();
         assert_eq!(pending.drain().count(), 1);
+    }
+
+    #[test]
+    fn attempt_quota_shares_structural_staging_budget() {
+        use serde_json::json;
+
+        let mut pending = PendingStructuralEvents::default();
+        let quota =
+            json!({"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":23.0}}});
+        let quota_bytes = quota.to_string().len();
+        let overhead = json!({"text":""}).to_string().len();
+        let prefix = |bytes| json!({"text":"x".repeat(bytes - overhead)});
+        pending.replace_attempt_quota(quota.clone()).unwrap();
+        assert!(
+            pending
+                .push(prefix(MAX_STAGED_BYTES - quota_bytes + 1))
+                .is_err()
+        );
+        let fits = prefix(MAX_STAGED_BYTES - quota_bytes);
+        pending.push(fits).unwrap();
+
+        let larger = json!({"type":"codex.rate_limits","plan_type":"pro","rate_limits":{"primary":{"used_percent":23.0}}});
+        assert!(pending.replace_attempt_quota(larger).is_err());
+        let replacement =
+            json!({"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":42.0}}});
+        pending.replace_attempt_quota(replacement.clone()).unwrap();
+        let mut ready = pending.drain();
+        assert_eq!(ready.next(), Some(replacement));
+        assert_eq!(ready.count(), 1);
+        pending.push(prefix(MAX_STAGED_BYTES)).unwrap();
+        assert!(pending.replace_attempt_quota(quota).is_err());
     }
 
     /// Shape recorded from a live turn that exhausted the five hour window: the
@@ -1061,6 +1358,52 @@ mod tests {
     }
 
     #[test]
+    fn quota_close_snapshot_requires_unambiguous_exhaustion_and_no_credits() {
+        let now = 100_000;
+        let snapshot = serde_json::json!({"type":"codex.rate_limits","rate_limits":{
+            "allowed":false,"limit_reached":true,"primary":{
+                "used_percent":100,"window_minutes":300,"reset_after_seconds":90
+            }},"credits":{"has_credits":false,"unlimited":false,"balance":"0"}});
+        let limit = quota_close_snapshot(&snapshot, now).unwrap();
+        assert_eq!(limit.window, Some(CodexLimitWindow::FiveHour));
+        assert_eq!(limit.resets_at, Some(now + 90));
+        assert!(classify_event_failure(&snapshot).is_none());
+        for (replacement, value) in [
+            ("/rate_limits/allowed", serde_json::json!(true)),
+            ("/rate_limits/limit_reached", serde_json::Value::Null),
+            ("/rate_limits/primary/used_percent", serde_json::json!(70)),
+            (
+                "/rate_limits/primary/reset_after_seconds",
+                serde_json::json!(0),
+            ),
+            (
+                "/rate_limits/primary/reset_after_seconds",
+                serde_json::json!(u64::MAX),
+            ),
+            ("/credits", serde_json::Value::Null),
+            ("/credits/has_credits", serde_json::json!(true)),
+            ("/credits/unlimited", serde_json::json!(true)),
+            ("/credits/balance", serde_json::json!(1.25)),
+            ("/credits/balance", serde_json::json!("bad balance")),
+        ] {
+            let mut changed = snapshot.clone();
+            *changed.pointer_mut(replacement).unwrap() = value;
+            assert!(
+                quota_close_snapshot(&changed, now).is_none(),
+                "{replacement}: {changed}"
+            );
+        }
+        let mut both = snapshot.clone();
+        both["rate_limits"]["secondary"] = serde_json::json!({
+            "used_percent":100,"window_minutes":10080,"reset_at":now+100
+        });
+        assert!(quota_close_snapshot(&both, now).is_none());
+        let mut elapsed = snapshot.clone();
+        elapsed["rate_limits"]["primary"]["reset_at"] = serde_json::json!(now - 1);
+        assert!(quota_close_snapshot(&elapsed, now).is_none());
+    }
+
+    #[test]
     fn reads_usage_limit_reset_clock() {
         let limit = usage_limit_from_event(&spent_five_hour_window()).expect("usage limit");
         assert_eq!(limit.message, "The usage limit has been reached");
@@ -1072,10 +1415,12 @@ mod tests {
     #[test]
     fn attributes_the_window_whose_clock_matches() {
         let mut payload = spent_five_hour_window();
-        // Same error, but it is the weekly window that ran out.
+        // Both clocks now identify the weekly window rather than disagreeing.
         payload["error"]["resets_in_seconds"] = serde_json::json!(596_368u64);
+        payload["error"]["resets_at"] = serde_json::json!(1789466238u64);
         let limit = usage_limit_from_event(&payload).expect("usage limit");
         assert_eq!(limit.window, Some(CodexLimitWindow::SevenDay));
+        assert_eq!(limit.resets_at, Some(1789466238));
     }
 
     #[test]
@@ -1131,6 +1476,56 @@ mod tests {
         let limit = usage_limit_from_event(&payload).expect("usage limit");
         assert_eq!(limit.resets_at, None);
         assert_eq!(limit.window, None);
+    }
+
+    #[test]
+    fn quota_without_a_matching_window_clock_has_no_claim() {
+        let error = serde_json::json!({"type":"error", "error":{
+            "code":"usage_limit_reached", "resets_at":500
+        }, "headers":{
+            "X-Codex-Primary-Window-Minutes":300,"X-Codex-Primary-Reset-At":200
+        }});
+        let mut both = error.clone();
+        both["headers"]["X-Codex-Secondary-Window-Minutes"] = serde_json::json!(10080);
+        both["headers"]["X-Codex-Secondary-Reset-At"] = serde_json::json!(900);
+        let mut no_error_clock = error.clone();
+        no_error_clock["error"]
+            .as_object_mut()
+            .unwrap()
+            .remove("resets_at");
+        for (payload, resets_at) in [
+            (error, Some(500)),
+            (both, Some(500)),
+            (no_error_clock, None),
+        ] {
+            let limit = usage_limit_from_event(&payload).unwrap();
+            assert_eq!(limit.window, None, "{payload}");
+            assert_eq!(limit.resets_at, resets_at);
+        }
+    }
+
+    #[test]
+    fn untyped_error_envelope_preserves_quota_in_json_and_sse() {
+        let error = serde_json::json!({"error":{"type":"usage_limit_reached", "message":"Synthetic limit"}});
+        let json =
+            usage_limit_from_response(error.to_string().as_bytes(), &[]).expect("JSON envelope");
+        let sse = usage_limit_from_response(format!("data: {error}\n\n").as_bytes(), &[])
+            .expect("SSE envelope");
+        assert_eq!(sse, json);
+        let failure = classify_event_failure(&error).unwrap();
+        assert_eq!(failure.client_status(), 429);
+        assert!(!failure.retryable());
+    }
+
+    #[test]
+    fn completed_done_with_quota_in_error_field_is_not_an_authoritative_rejection() {
+        let completed = serde_json::json!({"type":"response.done","response":{"status":"completed",
+            "error":{"type":"usage_limit_reached"}
+        }});
+        assert!(usage_limit_from_event(&completed).is_none());
+        assert!(
+            usage_limit_from_response(format!("data: {completed}\n\n").as_bytes(), &[]).is_none()
+        );
     }
 
     #[test]
@@ -1414,8 +1809,8 @@ data: {"type":"response.completed","response":{"status":"completed"}}
     }
 
     #[test]
-    fn incomplete_policy_only_accepts_consistent_max_output_terminal() {
-        let allowed = serde_json::json!({
+    fn codex_classifies_incomplete_terminals_as_failures() {
+        let incomplete = serde_json::json!({
             "type":"response.incomplete",
             "response": {
                 "status":"incomplete",
@@ -1423,17 +1818,8 @@ data: {"type":"response.completed","response":{"status":"completed"}}
                 "incomplete_details":{"reason":"max_output_tokens"}
             }
         });
-        assert!(response_is_incomplete_terminal(&allowed));
-        assert!(is_standard_max_output_tokens_incomplete(&allowed));
-        let allowed_without_status = serde_json::json!({
-            "type":"response.incomplete",
-            "response": {
-                "incomplete_details":{"reason":"max_output_tokens"}
-            }
-        });
-        assert!(is_standard_max_output_tokens_incomplete(
-            &allowed_without_status
-        ));
+        assert!(response_is_incomplete_terminal(&incomplete));
+        assert!(classify_event_failure(&incomplete).is_some());
 
         for rejected in [
             serde_json::json!({
@@ -1466,7 +1852,6 @@ data: {"type":"response.completed","response":{"status":"completed"}}
             }),
         ] {
             assert!(response_is_incomplete_terminal(&rejected));
-            assert!(!is_standard_max_output_tokens_incomplete(&rejected));
             assert!(classify_event_failure(&rejected).is_some());
         }
     }

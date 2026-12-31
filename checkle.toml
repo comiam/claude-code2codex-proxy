@@ -9,6 +9,7 @@ mode = "cargo"
 command = [
   "cargo",
   "clippy",
+  "--locked",
   "--all-targets",
   "--message-format=json",
   "--",
@@ -19,12 +20,12 @@ command = [
 [[check]]
 name = "build"
 mode = "cargo"
-command = ["cargo", "build", "--all", "--message-format=json"]
+command = ["cargo", "build", "--locked", "--all", "--message-format=json"]
 
 [[check]]
 name = "test"
 mode = "cargo"
-command = ["cargo", "test", "--all", "--message-format=json"]
+command = ["cargo", "test", "--locked", "--all", "--message-format=json"]
 
 [[group]]
 name = "all"

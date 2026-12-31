@@ -5,28 +5,49 @@ use crate::config;
 use super::model_catalog::{catalog_model, catalog_models};
 use super::request::ServiceTier;
 
-/// Baseline allowlist compiled into the binary. At runtime the Codex CLI's
-/// model cache (`model_catalog`) extends it, so models OpenAI ships to Codex
-/// work before a proxy release lists them.
-pub const ALLOWED_MODELS: &[&str] = &[
-    "gpt-5.2",
-    "gpt-5.3-codex",
-    "gpt-5.3-codex-spark",
-    "gpt-5.4",
-    "gpt-5.4-mini",
-    "gpt-5.5",
-    "gpt-5.6-luna",
-    "gpt-5.6-sol",
-    "gpt-5.6-terra",
-    "gpt-6-astra",
-    "gpt-6-luna",
-    "gpt-6-sol",
-    "gpt-6.1-sol",
-    "gpt-6.1-terra",
-    "gpt-6.2-sol",
-    "gpt-6.2-astra",
-    "gpt-6.3-astra",
-];
+#[derive(Clone, Copy)]
+enum BuiltinLane {
+    Full,
+    LiteWithFullOptIn,
+    LiteOnly { web_search_model: &'static str },
+}
+
+// Keep the public allowlist and built-in lane lookup derived from the same
+// local table. The dynamic catalog is consulted only for non-built-ins.
+macro_rules! builtin_models {
+    ($($model:literal => $lane:expr),+ $(,)?) => {
+        /// Baseline allowlist compiled into the binary. The Codex CLI's model
+        /// cache can add API-supported models before the next proxy release.
+        pub const ALLOWED_MODELS: &[&str] = &[$($model),+];
+
+        fn builtin_lane(model: &str) -> Option<BuiltinLane> {
+            match model {
+                $($model => Some($lane),)+
+                _ => None,
+            }
+        }
+    };
+}
+
+builtin_models! {
+    "gpt-5.2" => BuiltinLane::Full,
+    "gpt-5.3-codex" => BuiltinLane::Full,
+    "gpt-5.3-codex-spark" => BuiltinLane::Full,
+    "gpt-5.4" => BuiltinLane::Full,
+    "gpt-5.4-mini" => BuiltinLane::Full,
+    "gpt-5.5" => BuiltinLane::Full,
+    "gpt-5.6-luna" => BuiltinLane::LiteOnly { web_search_model: "gpt-5.6-sol" },
+    "gpt-5.6-sol" => BuiltinLane::LiteWithFullOptIn,
+    "gpt-5.6-terra" => BuiltinLane::LiteWithFullOptIn,
+    "gpt-6-astra" => BuiltinLane::LiteWithFullOptIn,
+    "gpt-6-luna" => BuiltinLane::LiteOnly { web_search_model: "gpt-6-sol" },
+    "gpt-6-sol" => BuiltinLane::LiteWithFullOptIn,
+    "gpt-6.1-sol" => BuiltinLane::LiteWithFullOptIn,
+    "gpt-6.1-terra" => BuiltinLane::LiteWithFullOptIn,
+    "gpt-6.2-sol" => BuiltinLane::LiteWithFullOptIn,
+    "gpt-6.2-astra" => BuiltinLane::LiteWithFullOptIn,
+    "gpt-6.3-astra" => BuiltinLane::LiteWithFullOptIn,
+}
 
 pub const MODEL_ALIASES: &[(&str, &str)] = &[
     ("haiku", "gpt-6-luna"),
@@ -155,8 +176,13 @@ fn resolve_with_model_override(model: &str, override_model: Option<&str>) -> Res
         .map(|(_, target)| *target)
         .unwrap_or(model);
 
-    let requested = resolve_tier_model_alias(alias);
+    apply_model_override(resolve_tier_model_alias(alias), override_model)
+}
 
+pub(in crate::providers::codex) fn apply_model_override(
+    requested: ResolvedModel,
+    override_model: Option<&str>,
+) -> ResolvedModel {
     let resolved = match override_model {
         Some(val) if !val.is_empty() => resolve_tier_model_alias(val),
         _ => requested.clone(),
@@ -201,41 +227,19 @@ pub fn assert_allowed_model(model: &str) -> Result<(), ModelNotAllowedError> {
 }
 
 pub fn uses_responses_lite(model: &str) -> bool {
-    matches!(
-        model,
-        "gpt-5.6-luna"
-            | "gpt-5.6-sol"
-            | "gpt-5.6-terra"
-            | "gpt-6-astra"
-            | "gpt-6-luna"
-            | "gpt-6-sol"
-            | "gpt-6.1-sol"
-            | "gpt-6.1-terra"
-            | "gpt-6.2-sol"
-            | "gpt-6.2-astra"
-            | "gpt-6.3-astra"
-    ) || (!ALLOWED_MODELS.contains(&model)
-        && catalog_model(model)
-            .is_some_and(|entry| entry.supported_in_api && entry.use_responses_lite))
+    uses_responses_lite_with_full_lane(model, false)
 }
 
 /// Opt known full-lane models out of Lite without overriding advisory catalog
 /// metadata for models whose full-lane availability is unknown.
 pub fn uses_responses_lite_with_full_lane(model: &str, full_lane: bool) -> bool {
-    if full_lane
-        && matches!(
-            model,
-            "gpt-5.6-sol"
-                | "gpt-5.6-terra"
-                | "gpt-6-astra"
-                | "gpt-6-sol"
-                | "gpt-6.1-sol"
-                | "gpt-6.1-terra"
-        )
-    {
-        return false;
+    match builtin_lane(model) {
+        Some(BuiltinLane::Full) => false,
+        Some(BuiltinLane::LiteOnly { .. }) => true,
+        Some(BuiltinLane::LiteWithFullOptIn) => !full_lane,
+        None => catalog_model(model)
+            .is_some_and(|entry| entry.supported_in_api && entry.use_responses_lite),
     }
-    uses_responses_lite(model)
 }
 
 /// Luna models exist only behind the Responses Lite lane; the full
@@ -243,9 +247,8 @@ pub fn uses_responses_lite_with_full_lane(model: &str, full_lane: bool) -> bool 
 /// found gpt-5.6-luna-free-...). Hosted web_search requests must run on the
 /// full lane, so luna is upgraded to its nearest full-lane sibling.
 pub fn full_lane_web_search_model(model: &str) -> &str {
-    match model {
-        "gpt-5.6-luna" => "gpt-5.6-sol",
-        "gpt-6-luna" => "gpt-6-sol",
+    match builtin_lane(model) {
+        Some(BuiltinLane::LiteOnly { web_search_model }) => web_search_model,
         _ => model,
     }
 }
@@ -279,6 +282,9 @@ mod tests {
             "gpt-6-sol",
             "gpt-6.1-sol",
             "gpt-6.1-terra",
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "gpt-6.3-astra",
         ] {
             assert!(uses_responses_lite_with_full_lane(model, false), "{model}");
             assert!(!uses_responses_lite_with_full_lane(model, true), "{model}");
@@ -543,10 +549,12 @@ mod tests {
             assert!(assert_allowed_model(model).is_ok(), "{model}");
             assert!(is_valid_model_for_codex(model), "{model}");
             assert!(uses_responses_lite(model), "{model}");
-            // Full-lane availability is not established for these models.
-            assert!(uses_responses_lite_with_full_lane(model, true), "{model}");
             let fast = format!("{model}-fast");
-            assert_eq!(tier_model_variants(model), [fast.clone()], "{model}");
+            assert_eq!(
+                tier_model_variants(model),
+                std::slice::from_ref(&fast),
+                "{model}"
+            );
             for (requested, tier) in [(model, None), (fast.as_str(), Some(ServiceTier::Priority))] {
                 assert!(is_valid_model_for_codex(requested), "{requested}");
                 let resolved = resolve_with_model_override(requested, None);

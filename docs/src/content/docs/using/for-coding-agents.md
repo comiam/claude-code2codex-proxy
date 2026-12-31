@@ -3,7 +3,7 @@ title: For coding agents
 description: Give coding agents machine-readable docs, model discovery, the minimal environment contract, authoritative references, diagnostics, and safe data-handling rules.
 ---
 
-Documentation is maintained as Markdown in this repository. Start with the [documentation index](../index.md) and follow the pages relevant to the task. Compatibility is supported only for Codex; other providers are available without guarantees and at your own risk.
+Documentation is maintained as Markdown in this repository. Start with the [documentation index](../index.md) and follow the pages relevant to the task. Codex is the only upstream.
 
 ## Discover models at runtime
 
@@ -11,11 +11,10 @@ The installed CLI and running server are authoritative for the active build:
 
 ```sh
 claude-code-proxy models
-claude-code-proxy models --full
 curl -s http://127.0.0.1:18765/v1/models
 ```
 
-Use the compact CLI output for a provider overview. Use `--full` when a Cursor model alias must be resolved. Do not maintain an exhaustive model list in agent memory because provider catalogs and account access change.
+The CLI already lists the full Codex catalog; `--full` is accepted for compatibility. Do not hard-code the list because Codex catalog and account access can change.
 
 ## Minimal environment contract
 

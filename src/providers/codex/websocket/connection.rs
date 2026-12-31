@@ -229,5 +229,11 @@ async fn run_turn(ws: &mut CodexWebSocketStream, mut turn: StartTurn) -> bool {
         invalidate_codex_websocket_pool_socket(reservation, Some(turn.entry.socket_id));
     }
     // No await between insertion, socket-ID publication and terminal delivery.
+    // Only now can maintenance count the returned socket as idle. A newer
+    // checkout, if any, still owns its own lease.
+    drop(turn.entry);
+    if inserted {
+        cleanup_pool_with_policy(crate::config::codex_cache_policy());
+    }
     reusable && inserted
 }

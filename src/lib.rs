@@ -6,7 +6,6 @@ pub(crate) use bounded_json::bounded_json_size;
 pub mod config;
 pub mod logging;
 pub mod monitor;
-pub mod openai_compat;
 pub mod paths;
 pub mod project;
 pub mod provider;
@@ -22,5 +21,5 @@ pub mod tui;
 
 pub use crate::anthropic::error::{ErrorDetail, ErrorEnvelope, json_error};
 pub use crate::anthropic::schema::MessagesRequest;
-pub use crate::provider::{AuthCommand, CliHandlers, Provider, RequestContext};
+pub use crate::provider::{AuthCommand, MessagesHandler, RequestContext};
 pub use crate::registry::Registry;

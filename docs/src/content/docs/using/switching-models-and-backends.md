@@ -1,22 +1,22 @@
 ---
-title: Switching models and backends
-description: Choose launch-time patterns for switching between claude-code-proxy and direct Anthropic, then switch routed models within a proxy session.
+title: Switching models and endpoints
+description: Choose launch-time patterns for switching between claude-code-proxy and direct Anthropic, then switch Codex models within a proxy session.
 ---
 
-Claude Code binds its base URL and client auth when the process starts. A **backend switch** needs a new Claude Code process. A **model switch** can stay in the same proxy-backed session because the proxy routes each request by model ID.
+Claude Code binds its base URL and client auth when the process starts. Switching between this proxy and direct Anthropic needs a new Claude Code process. Switching Codex models can stay in the same proxy-backed session.
 
 | Goal | Pattern |
 | --- | --- |
 | Always use the proxy | Put client variables in `~/.claude/settings.json` |
 | Try one model once | Prefix `claude` with environment variables or use an alias |
 | Toggle between proxy and direct Anthropic | Use a launch wrapper controlled by a flag |
-| Stay on the proxy and change provider or model | Use `/model`, `--model`, or a new `ANTHROPIC_MODEL` |
+| Stay on the proxy and change Codex model | Use `/model`, `--model`, or a new `ANTHROPIC_MODEL` |
 
 ## One-shot aliases
 
 ```sh
 alias csol='ANTHROPIC_BASE_URL=http://127.0.0.1:18765 ANTHROPIC_AUTH_TOKEN=unused ANTHROPIC_MODEL=gpt-6-sol[1m] ANTHROPIC_SMALL_FAST_MODEL=gpt-6-luna[1m] CLAUDE_CODE_AUTO_COMPACT_WINDOW=272000 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK=1 claude'
-alias cgrok='ANTHROPIC_BASE_URL=http://127.0.0.1:18765 ANTHROPIC_AUTH_TOKEN=unused ANTHROPIC_MODEL=grok-4.5 ANTHROPIC_SMALL_FAST_MODEL=grok-4.5 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK=1 claude'
+alias cterra='ANTHROPIC_BASE_URL=http://127.0.0.1:18765 ANTHROPIC_AUTH_TOKEN=unused ANTHROPIC_MODEL=gpt-6.1-terra ANTHROPIC_SMALL_FAST_MODEL=gpt-6-luna CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK=1 claude'
 ```
 
 These affect only the launched process.
@@ -54,7 +54,7 @@ Toggle it with ordinary file operations:
 ```sh
 mkdir -p ~/.claude
 touch ~/.claude/claude-code-proxy-enabled
-printf '%s\n' 'kimi-for-coding[1m]' > ~/.claude/claude-code-proxy-model
+printf '%s\n' 'gpt-6.1-terra[1m]' > ~/.claude/claude-code-proxy-model
 # Disable for future sessions
 rm ~/.claude/claude-code-proxy-enabled
 ```
@@ -67,12 +67,10 @@ With the base URL already pointing to the proxy:
 
 ```text
 /model gpt-6-sol-fast[1m]
-/model kimi-for-coding[1m]
-/model grok-4.5
-/model cursor:gpt-5.5
+/model gpt-6.1-terra
 ```
 
-The provider changes with the model. Provider auth must already exist. Claude Code preserves one conversation, while provider-specific in-memory continuation can reset when the provider or model changes.
+Claude Code retains its conversation. Changing models can invalidate in-memory Codex continuation, in which case the proxy uses the client-supplied history.
 
 ## Scope
 

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use crate::request_identity::ConversationIdentity;
+use super::ContinuationOwner;
 
 use super::translate::request::{ResponsesInputItem, ResponsesRequest};
 
@@ -28,7 +28,7 @@ struct OwnerState {
 
 #[derive(Default)]
 struct ContinuationRegistry {
-    owners: HashMap<ConversationIdentity, OwnerState>,
+    owners: HashMap<ContinuationOwner, OwnerState>,
     total_transcript_bytes: u64,
 }
 
@@ -61,7 +61,7 @@ pub struct ContinuationCandidate {
 #[derive(Clone)]
 pub(crate) struct ContinuationReservation {
     candidate: ContinuationCandidate,
-    owner: Option<ConversationIdentity>,
+    owner: Option<ContinuationOwner>,
     origin_socket_id: Option<u64>,
     pool_enabled: bool,
     record_transcript: bool,
@@ -72,7 +72,7 @@ pub(crate) struct ContinuationReservation {
 impl ContinuationReservation {
     pub(crate) fn new(
         candidate: ContinuationCandidate,
-        owner: Option<ConversationIdentity>,
+        owner: Option<ContinuationOwner>,
         origin_socket_id: Option<u64>,
     ) -> Self {
         let enabled = candidate.turn_id.is_some();
@@ -91,10 +91,7 @@ impl ContinuationReservation {
         Self::new(candidate.clone(), None, None)
     }
 
-    pub(crate) fn for_owner_turn(
-        owner: Option<&ConversationIdentity>,
-        turn_id: Option<u64>,
-    ) -> Self {
+    pub(crate) fn for_owner_turn(owner: Option<&ContinuationOwner>, turn_id: Option<u64>) -> Self {
         Self::new(
             ContinuationCandidate {
                 turn_id,
@@ -106,6 +103,15 @@ impl ContinuationReservation {
             owner.cloned(),
             None,
         )
+    }
+
+    /// Keep the exact turn and its lease without cloning the request candidate.
+    pub(super) fn cleanup_snapshot(&self) -> Self {
+        let mut cleanup =
+            Self::for_owner_turn(self.owner(), self.turn_id()).without_transcript_recording();
+        cleanup.pool_enabled = self.pool_enabled;
+        cleanup.lease = self.lease.clone();
+        cleanup
     }
 
     pub(crate) fn without_transcript_recording(mut self) -> Self {
@@ -129,7 +135,7 @@ impl ContinuationReservation {
         &self.candidate
     }
 
-    pub(crate) fn owner(&self) -> Option<&ConversationIdentity> {
+    pub(crate) fn owner(&self) -> Option<&ContinuationOwner> {
         self.owner.as_ref()
     }
 
@@ -170,13 +176,13 @@ pub fn continuation_candidate(
     body: &ResponsesRequest,
     enabled: bool,
 ) -> ContinuationCandidate {
-    let owner = session_id.map(|session_id| ConversationIdentity::Main(session_id.to_owned()));
+    let owner = session_id.map(|session_id| ContinuationOwner::Main(session_id.to_owned()));
     continuation_candidate_inner(owner.as_ref(), body, enabled, "missing_session").into_candidate()
 }
 
 #[cfg(test)]
 pub(crate) fn continuation_candidate_for_owner(
-    owner: Option<&ConversationIdentity>,
+    owner: Option<&ContinuationOwner>,
     body: &ResponsesRequest,
     enabled: bool,
 ) -> ContinuationReservation {
@@ -184,7 +190,7 @@ pub(crate) fn continuation_candidate_for_owner(
 }
 
 pub(crate) fn reserve_owner_request(
-    owner: Option<&ConversationIdentity>,
+    owner: Option<&ContinuationOwner>,
     body: &ResponsesRequest,
     previous_enabled: bool,
     reuse_enabled: bool,
@@ -211,7 +217,7 @@ pub(crate) fn reserve_owner_request(
 }
 
 fn continuation_candidate_inner(
-    owner: Option<&ConversationIdentity>,
+    owner: Option<&ContinuationOwner>,
     body: &ResponsesRequest,
     enabled: bool,
     missing_owner_reason: &str,
@@ -278,7 +284,7 @@ fn continuation_candidate_inner(
 }
 
 fn continuation_candidate_from_state(
-    owner: &ConversationIdentity,
+    owner: &ContinuationOwner,
     turn_id: u64,
     body: &ResponsesRequest,
     state: Option<ContinuationState>,
@@ -370,7 +376,7 @@ pub fn record_continuation(
     response_id: Option<&str>,
     output_items: &[ResponsesInputItem],
 ) {
-    let owner = session_id.map(|session_id| ConversationIdentity::Main(session_id.to_owned()));
+    let owner = session_id.map(|session_id| ContinuationOwner::Main(session_id.to_owned()));
     let reservation = ContinuationReservation::new(
         ContinuationCandidate {
             turn_id,
@@ -455,7 +461,7 @@ pub(crate) fn record_continuation_for_owner(
 
 #[deprecated(note = "use the owner-aware provider flow for typed conversation ownership")]
 pub fn abort_continuation(session_id: Option<&str>, turn_id: Option<u64>) {
-    let owner = session_id.map(|session_id| ConversationIdentity::Main(session_id.to_owned()));
+    let owner = session_id.map(|session_id| ContinuationOwner::Main(session_id.to_owned()));
     abort_continuation_inner(owner.as_ref(), turn_id);
 }
 
@@ -463,7 +469,7 @@ pub(crate) fn abort_continuation_for_owner(reservation: &ContinuationReservation
     abort_continuation_inner(reservation.owner(), reservation.turn_id());
 }
 
-fn abort_continuation_inner(owner: Option<&ConversationIdentity>, turn_id: Option<u64>) {
+fn abort_continuation_inner(owner: Option<&ContinuationOwner>, turn_id: Option<u64>) {
     let (Some(owner), Some(turn_id)) = (owner, turn_id) else {
         return;
     };
@@ -490,7 +496,7 @@ pub fn if_current_turn<T>(
     turn_id: Option<u64>,
     action: impl FnOnce() -> T,
 ) -> Option<T> {
-    let owner = session_id.map(|session_id| ConversationIdentity::Main(session_id.to_owned()));
+    let owner = session_id.map(|session_id| ContinuationOwner::Main(session_id.to_owned()));
     if_current_turn_inner(owner.as_ref(), turn_id, action)
 }
 
@@ -502,7 +508,7 @@ pub(crate) fn if_current_turn_for_owner<T>(
 }
 
 fn if_current_turn_inner<T>(
-    owner: Option<&ConversationIdentity>,
+    owner: Option<&ContinuationOwner>,
     turn_id: Option<u64>,
     action: impl FnOnce() -> T,
 ) -> Option<T> {
@@ -523,7 +529,7 @@ pub fn with_current_turn(
     turn_id: Option<u64>,
     action: impl FnOnce(),
 ) -> bool {
-    let owner = session_id.map(|session_id| ConversationIdentity::Main(session_id.to_owned()));
+    let owner = session_id.map(|session_id| ContinuationOwner::Main(session_id.to_owned()));
     if_current_turn_inner(owner.as_ref(), turn_id, action).is_some()
 }
 
@@ -536,7 +542,7 @@ pub(crate) fn with_current_turn_for_owner(
 
 #[deprecated(note = "use the owner-aware provider flow for typed conversation ownership")]
 pub fn is_current_turn(session_id: Option<&str>, turn_id: Option<u64>) -> bool {
-    let owner = session_id.map(|session_id| ConversationIdentity::Main(session_id.to_owned()));
+    let owner = session_id.map(|session_id| ContinuationOwner::Main(session_id.to_owned()));
     is_current_turn_inner(owner.as_ref(), turn_id)
 }
 
@@ -545,7 +551,7 @@ pub(crate) fn is_current_turn_for_owner(reservation: &ContinuationReservation) -
     is_current_turn_inner(reservation.owner(), reservation.turn_id())
 }
 
-fn is_current_turn_inner(owner: Option<&ConversationIdentity>, turn_id: Option<u64>) -> bool {
+fn is_current_turn_inner(owner: Option<&ContinuationOwner>, turn_id: Option<u64>) -> bool {
     let (Some(owner), Some(turn_id)) = (owner, turn_id) else {
         return false;
     };
@@ -558,11 +564,11 @@ fn is_current_turn_inner(owner: Option<&ConversationIdentity>, turn_id: Option<u
 
 #[deprecated(note = "use the owner-aware provider flow for typed conversation ownership")]
 pub fn clear_continuation(session_id: Option<&str>) {
-    let owner = session_id.map(|session_id| ConversationIdentity::Main(session_id.to_owned()));
+    let owner = session_id.map(|session_id| ContinuationOwner::Main(session_id.to_owned()));
     clear_continuation_for_owner(owner.as_ref());
 }
 
-pub(crate) fn clear_continuation_for_owner(owner: Option<&ConversationIdentity>) {
+pub(crate) fn clear_continuation_for_owner(owner: Option<&ContinuationOwner>) {
     let Some(owner) = owner else {
         return;
     };
@@ -581,11 +587,11 @@ pub(crate) fn clear_continuation_for_owner(owner: Option<&ConversationIdentity>)
 
 #[deprecated(note = "use the owner-aware test helper for typed conversation ownership")]
 pub fn has_continuation_for_tests(session_id: &str) -> bool {
-    let owner = ConversationIdentity::Main(session_id.to_owned());
+    let owner = ContinuationOwner::Main(session_id.to_owned());
     has_continuation_for_owner_for_tests(&owner)
 }
 
-pub(crate) fn has_continuation_for_owner_for_tests(owner: &ConversationIdentity) -> bool {
+pub(crate) fn has_continuation_for_owner_for_tests(owner: &ContinuationOwner) -> bool {
     let guard = REGISTRY.lock().unwrap();
     guard
         .as_ref()
@@ -738,7 +744,7 @@ fn evict_inactive_owners(registry: &mut ContinuationRegistry, now: u64, max_stat
     }
 }
 
-fn discard_transcript_for_turn(owner: &ConversationIdentity, turn_id: u64) {
+fn discard_transcript_for_turn(owner: &ContinuationOwner, turn_id: u64) {
     let mut guard = REGISTRY.lock().unwrap();
     if let Some(registry) = guard.as_mut()
         && let Some(state) = registry.owners.get_mut(owner)
@@ -761,12 +767,12 @@ mod tests {
         guard
     }
 
-    fn main_owner(session_id: &str) -> ConversationIdentity {
-        ConversationIdentity::Main(session_id.to_string())
+    fn main_owner(session_id: &str) -> ContinuationOwner {
+        ContinuationOwner::Main(session_id.to_string())
     }
 
-    fn agent_owner(session_id: &str, agent_id: &str) -> ConversationIdentity {
-        ConversationIdentity::Agent(session_id.to_string(), agent_id.to_string())
+    fn agent_owner(session_id: &str, agent_id: &str) -> ContinuationOwner {
+        ContinuationOwner::Agent(session_id.to_string(), agent_id.to_string())
     }
 
     fn input(text: &str) -> ResponsesInputItem {
@@ -801,11 +807,7 @@ mod tests {
         serde_json::from_value(serde_json::Value::Object(fields)).unwrap()
     }
 
-    fn start_and_record(
-        owner: &ConversationIdentity,
-        request: &ResponsesRequest,
-        response_id: &str,
-    ) {
+    fn start_and_record(owner: &ContinuationOwner, request: &ResponsesRequest, response_id: &str) {
         let reservation = continuation_candidate_for_owner(Some(owner), request, true);
         record_continuation_for_owner(&reservation, request, Some(response_id), Some(1), &[]);
     }
@@ -1368,7 +1370,7 @@ mod tests {
     }
 
     fn record_with_output_items(
-        owner: &ConversationIdentity,
+        owner: &ContinuationOwner,
         request: &ResponsesRequest,
         response_id: &str,
         output_items: &[ResponsesInputItem],

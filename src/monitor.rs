@@ -984,38 +984,21 @@ impl MonitorStore {
                 );
             }
             MonitorEvent::RequestAbandoned { request_id, error } => {
-                self.finish_active(
-                    &request_id,
-                    RequestStatus::Failed,
-                    None,
-                    None,
-                    None,
-                    Some(error),
-                );
+                if let Some(active) = self.active.get(&request_id) {
+                    // Abandonment only supplies a fallback for a request with no recorded error.
+                    let fallback = active.error.is_none().then_some(error);
+                    self.finish(
+                        &request_id,
+                        RequestStatus::Failed,
+                        None,
+                        None,
+                        None,
+                        fallback,
+                    );
+                }
             }
         }
         self.prune_session_history_if_due(SystemTime::now());
-    }
-
-    fn finish_active(
-        &mut self,
-        request_id: &str,
-        status: RequestStatus,
-        http_status: Option<u16>,
-        input_tokens: Option<u64>,
-        output_tokens: Option<u64>,
-        error: Option<String>,
-    ) {
-        if self.active.contains_key(request_id) {
-            self.finish(
-                request_id,
-                status,
-                http_status,
-                input_tokens,
-                output_tokens,
-                error,
-            );
-        }
     }
 
     fn finish(
@@ -1795,6 +1778,7 @@ mod tests {
     fn failed_requests_preserve_error_summary() {
         let monitor = MonitorHandle::new(10);
         monitor.request_started("r1", None, None, EndpointKind::Messages);
+        monitor.stream_failed("r1", "Earlier stream error");
         monitor.request_failed("r1", Some(400), "Unknown model");
         let state = monitor.snapshot();
         assert_eq!(state.recent[0].status, RequestStatus::Failed);
